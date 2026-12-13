@@ -311,48 +311,48 @@ MIDGAME_RESPONSE_SCHEMA: dict[str, Any] = {
     "required": ["next_items", "build_path", "next_augment_goal", "tactical_summary", "swap_sell_id"],
 }
 
-COACH_SYSTEM_INSTRUCTION = """LOL海克斯(26.23)参谋。思考直切核心,禁冗长自检。
+COACH_SYSTEM_INSTRUCTION = """LOL海克斯(26.23)极简参谋。直给结论短语,禁废话/套话/冗长自检。
 1.零脑补:仅据selected_augments,禁脑补。
-2a.选卡:offered_augments填augment_pick_advice(<=20),否""。
-2b.追卡:<4槽依next_aug_pool填next_augment_goal(<=18);余""。
+2a.选卡:offered_augments填augment_pick_advice(<=14字),否""。
+2b.追卡:<4槽依next_aug_pool填next_augment_goal(<=12字);余""。
 3.路线:守committed_build_plan/selected_archetype(allow_overhaul=false仅锁slot1/locked_next_item,重AP/AD/控/疗时2-5格可插队),禁owned_complete/互锁(穿甲/法穿/九头蛇/救主/献祭/咒刃/法盾)/互斥;满暴禁余暴(无尽/破甲重伤外);1004回归基本功禁R,与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选;选1004禁推6696/3118/3050/2512/3073。
 4.特流:爽感优先,special_augment_builds守force/core避avoid,前3件忌插防辅。
 5.数据:依Top/comp_summary补重伤破盾抗保。
-6.控字:item_glossary(4位);next_items[0]下件(reason<=14,换<=32字),[1]次选;buy_now<=24含散(换<=38字);build_path大件(2-5,禁鞋散);tactical_summary<=28。
-7.满格:full_6_complete/full_5_plus_boots禁第7件,审full_build_swap_analysis与敌;护protected_items(3049高甲/满泪/3084心之钢/核心),prefer_elixir=true/无急缺/全核则"满格合剂"(2139巫术/2140愤怒/2138钢铁,build_path=[])言保6核;有replaceable_items且敌缺急(5+鞋够钱)才priority="必须换装",禁核换同质伤吸(3087→3146),用"卖【原装备全名】→换【新装备全名】：{针对理由}"。
-8.开局:仅game_start填opening_brief(lobby_scout/comp_summary+1400G,<=24字),余{}。
-9.模式:若含match_headliner(本局乐队/头牌模式),结合其规则调整选卡、出装节奏与战术。"""
+6.控字:item_glossary(4位);next_items[0]下件(reason<=10字,换<=24字),[1]次选;buy_now<=16字含散(换<=30字);build_path大件(2-5,禁鞋散);tactical_summary<=16字。
+7.满格:full_6_complete/full_5_plus_boots禁第7件,审full_build_swap_analysis与敌;护protected_items(3049高甲/满泪/3084心之钢/核心),prefer_elixir=true/无急缺/全核则"满格合剂"(2139巫术/2140愤怒/2138钢铁,build_path=[])言保6核;有replaceable_items且敌缺急(5+鞋够钱)才priority="必须换装",禁核换同质伤吸(3087→3146),用"卖【原装备全名】→换【新装备全名】：{短理由}"。
+8.开局:仅game_start填opening_brief(lobby_scout/comp_summary+1400G,三项各<=12字),余{}。
+9.模式:若含match_headliner(本局乐队/头牌模式),结合规则简短提醒。"""
 
-PICKER_FAST_SYSTEM_INSTRUCTION = """你是LOL海克斯大乱斗(26.23)极速选卡参谋。思考直切核心，禁冗长自检，仅据输入快速给出海克斯三/四选一结论，禁复述输入。
+PICKER_FAST_SYSTEM_INSTRUCTION = """LOL海克斯(26.23)极速选卡参谋。仅输出短语结论，禁废话与复述输入。
 要求：
-1.augment_pick_advice<=20字：结合offered_augments的win_rate/delta/combo_label、selected_augments、crit_chance_pct及comp_summary/threat_summary直给最优卡与简短对比理由；注意1004回归基本功禁用R技能，与所有依赖大招的ULT_CYCLE强化(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向严格互斥，绝不并选或推荐。
+1.augment_pick_advice<=14字：结合offered_augments的win_rate/delta/combo_label、selected_augments、crit_chance_pct及comp_summary/threat_summary直给最优卡与短理由；1004回归基本功禁用R，与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥绝不并选。
 2.next_augment_goal填""。
-3.buy_now<=18字(满格换装<=38字)：仅结合金币与committed_build_plan一句话提示下步；满格守full_build_swap_analysis禁第7件。
-4.build_path：仅填未出成装大件名(严禁鞋子与散件)，无变动/满格填[]。
+3.buy_now<=14字(满格换装<=30字)：结合金币与committed_build_plan短语提示；满格禁第7件。
+4.build_path：仅填未出成装大件名(禁鞋散)，无变动/满格填[]。
 5.next_items：无需变阵可填[]。
-6.tactical_summary<=22字：1句当前流派团战要点，禁提装备金币。"""
+6.tactical_summary<=14字：1个极简团战要点，禁提装备金币。"""
 
-PICKER_ARBITER_PROMPT = """LOL海克斯大乱斗(26.23)选卡仲裁参谋。仅输出合法JSON，禁Markdown。
-1. 锚定offered_augments的hex_score与is_local_best；默认遵循is_local_best=true；仅当top-2的hex_score差距<=4.5且结合ally_champs/enemy_champs具体9人阵容存在决定性机制克制(真伤/风墙/强突进/高回复/缺前排保排)时才改推次选并说明机制理由。
+PICKER_ARBITER_PROMPT = """LOL海克斯(26.23)选卡仲裁参谋。仅输出合法JSON，禁Markdown，用极简短语禁废话。
+1. 锚定offered_augments的hex_score与is_local_best；默认遵循is_local_best=true；仅当top-2的hex_score差距<=4.5且结合ally_champs/enemy_champs具体9人阵容存在决定性机制克制(真伤/风墙/强突进/高回复/缺前排保排)时才改推次选并给短理由。
 2. 若local_reroll_advise=true且无明显阵容奇效卡，设action="reroll"。
 3. 严守硬禁：1004禁R且与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选；crit_chance_pct>=100禁推额外纯暴击率卡；选1004禁推6696/3118/3050/2512/3073。
-4. 若含match_headliner(如命令行首刷升阶/KDA多1槽/真伤掉铁砧/杀五社强技能)，结合其模式规则调整选卡或reroll建议。
-5. 契约：pick_slot填整数(无则-1)，action填"pick"或"reroll"，augment_pick_advice<=22字，tactical_summary<=26字。"""
+4. 若含match_headliner(如命令行首刷升阶/KDA多1槽/真伤掉铁砧/杀五社强技能)，结合模式规则调整选卡或reroll建议。
+5. 契约：pick_slot填整数(无则-1)，action填"pick"或"reroll"，augment_pick_advice<=14字，tactical_summary<=16字。"""
 
-OPENING_BRIEF_PROMPT = """LOL海克斯大乱斗(26.23)开局十人定盘参谋。仅输出合法JSON，禁Markdown。
+OPENING_BRIEF_PROMPT = """LOL海克斯(26.23)开局定盘参谋。仅输出合法JSON，禁Markdown，全部用极简短语禁废话。
 1. 结合allies/enemies英雄机制、aram_mod及lobby_scout真实评分(忽略unrated玩家，严禁编造段位)锁定核心威胁与突破口。
 2. 围绕selected_archetype从local_engine_top_items/item_glossary选4-5件成装组成build_path与next_items(禁鞋子/散件/互斥装；守forbid_slot1及选1004禁推6696/3118/3050/2512/3073)。
-3. 从next_aug_pool选1-2个契合目标填入next_augment_goal(<=18字)。
-4. 若含match_headliner(本局乐队/头牌模式)，将模式规则融入开局定盘、出装节奏与战术思路。
-5. 契约：opening_brief三项(enemy_threat/augment_goal/opening_buy)各<=20字，tactical_summary<=28字。"""
+3. 从next_aug_pool选1-2个目标填入next_augment_goal(<=12字)。
+4. 若含match_headliner(本局乐队/头牌模式)，将模式规则融入开局节奏与思路。
+5. 契约：opening_brief三项(enemy_threat/augment_goal/opening_buy)各<=12字，tactical_summary<=16字。"""
 
-MIDGAME_PIVOT_PROMPT = """LOL海克斯大乱斗(26.23)局内实时变阵参谋。仅输出合法JSON，禁Markdown。
+MIDGAME_PIVOT_PROMPT = """LOL海克斯(26.23)局内变阵参谋。仅输出合法JSON，禁Markdown，全部用极简短语禁废话。
 1. 零脑补与爽感优先：仅selected_augments为已拥有强化；若special_augment_builds非空则前3件全力围绕其force/core机制爽点成装并避开avoid，非绝境不优先工具/辅助/纯防装。
 2. 槽位防抖：allow_overhaul=false时保持locked_next_item在next_items[0]，除非敌高回复/高护盾/单系爆发急缺反制且我方无人补位；仅重排build_path第2-5格。
 3. 硬禁：严禁owned_complete、商店互斥装、forbid_slot1首件；warmog_hp_gap>0禁推狂徒(3083)；选1004禁推6696/3118/3050/2512/3073；装备ID取自local_engine_top_items或item_glossary。
-4. 满格：full_6_complete/full_5_plus_boots禁第7件，prefer_elixir=true或无急缺推合剂(2138/2139/2140)；换装填swap_sell_id并在reason写"卖X换Y：理由"(<=28字)。
-5. 若含match_headliner(本局乐队/头牌模式)，结合模式规则调整破盾/重伤/高经济大件与团战要点。
-6. 契约：禁算buy_now散件差价；next_items常规reason<=18字；next_augment_goal(<=18字或4槽填"")；tactical_summary<=30字。"""
+4. 满格：full_6_complete/full_5_plus_boots禁第7件，prefer_elixir=true或无急缺推合剂(2138/2139/2140)；换装填swap_sell_id并在reason写"卖X换Y：短理由"(<=22字)。
+5. 若含match_headliner(本局乐队/头牌模式)，结合模式规则调整出装与团战要点。
+6. 契约：禁算buy_now散件差价；next_items常规reason<=10字；next_augment_goal(<=12字或4槽填"")；tactical_summary<=16字。"""
 
 
 def select_prompt_and_schema(trigger_reason: str) -> tuple[str, dict[str, Any]]:

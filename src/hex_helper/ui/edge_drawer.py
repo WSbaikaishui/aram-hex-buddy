@@ -694,7 +694,7 @@ class EdgeBuildDrawer(QWidget):
             "QPushButton:hover { border-color: #0AC8B9; color: #FFFFFF; background-color: rgba(10, 62, 76, 235); }"
         )
         self.headliner_btn.clicked.connect(self._open_headliner_menu)
-        self.headliner_tip_lbl = QLabel("点选本局模式")
+        self.headliner_tip_lbl = QLabel("")
         self.headliner_tip_lbl.setWordWrap(True)
         self.headliner_tip_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.headliner_tip_lbl.setStyleSheet(
@@ -829,7 +829,7 @@ class EdgeBuildDrawer(QWidget):
             rl.setSpacing(6)
             tag_lbl = QLabel(tag_text)
             tag_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            tag_lbl.setFixedWidth(58)
+            tag_lbl.setFixedWidth(38)
             tag_lbl.setStyleSheet(
                 f"background-color: {tag_bg}; border: 1px solid {tag_color}; border-radius: 2px; "
                 f"padding: 1px 3px; color: {tag_color}; font-size: 9px; font-weight: bold;"
@@ -847,13 +847,13 @@ class EdgeBuildDrawer(QWidget):
             return row_w, val_lbl
 
         self.opening_brief_threat_row, self.opening_brief_threat_lbl = _make_brief_row(
-            "敌方威胁", "#F0E6D2", "rgba(200, 155, 60, 42)", "#F0E6D2"
+            "威胁", "#F0E6D2", "rgba(200, 155, 60, 42)", "#F0E6D2"
         )
         self.opening_brief_augment_row, self.opening_brief_augment_lbl = _make_brief_row(
-            "海克斯目标", "#0AC8B9", "rgba(10, 200, 185, 32)", "#E2E8F0"
+            "追卡", "#0AC8B9", "rgba(10, 200, 185, 32)", "#E2E8F0"
         )
         self.opening_brief_buy_row, self.opening_brief_buy_lbl = _make_brief_row(
-            "出门对策", "#C8AA6E", "rgba(200, 170, 110, 32)", "#FDE68A"
+            "出门", "#C8AA6E", "rgba(200, 170, 110, 32)", "#FDE68A"
         )
         self.opening_brief_card.hide()
         body_lay.addWidget(self.opening_brief_card)
@@ -951,7 +951,7 @@ class EdgeBuildDrawer(QWidget):
 
         sub_row = QHBoxLayout()
         sub_row.setSpacing(6)
-        self.next_reason_lbl = QLabel("进局自动计算唯一优先装备")
+        self.next_reason_lbl = QLabel("进局自动推荐")
         self.next_reason_lbl.setWordWrap(True)
         self.next_reason_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.next_reason_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1; font-size: 11px;")
@@ -965,7 +965,7 @@ class EdgeBuildDrawer(QWidget):
         nb_lay.addLayout(hero_row)
 
         # Instant Gold Shopping Action Strip (ALWAYS 1 line, synced at 0ms to live gold!)
-        self.buy_now_lbl = QLabel("◇ 进局后自动计算当前金币立刻买什么件")
+        self.buy_now_lbl = QLabel("进局按金币算散件")
         self.buy_now_lbl.setWordWrap(True)
         self.buy_now_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.buy_now_lbl.setStyleSheet(
@@ -1169,9 +1169,9 @@ class EdgeBuildDrawer(QWidget):
         coach_lay.addWidget(self.tier_nudge_lbl)
 
         self.coach_content_lbl = QLabel(
-            "云端 AI 参谋就绪 · 选牌 / 阵亡 / F6 自动推演"
+            "按 F6 呼叫云端参谋"
             if self._commercial
-            else "可在「AI 参谋」页填入 Gemini API Key 独立推演"
+            else "按 F6 呼叫 AI 参谋"
         )
         self.coach_content_lbl.setWordWrap(True)
         self.coach_content_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
@@ -1981,7 +1981,7 @@ class EdgeBuildDrawer(QWidget):
                 "QFrame#HeadlinerModeBar { background-color: rgba(7, 20, 34, 224); "
                 "border: 1px solid rgba(120, 90, 40, 155); border-radius: 2px; }"
             )
-            self.headliner_tip_lbl.setText("点选本局模式")
+            self.headliner_tip_lbl.setText("")
             self.headliner_tip_lbl.setStyleSheet(
                 "border: none; background: transparent; color: #7E7A70; font-size: 9px;"
             )
@@ -3670,7 +3670,7 @@ class EdgeBuildDrawer(QWidget):
                 f"border: none; background: transparent; color: #09C269; font-weight: bold; font-size: {self._fs(10)}px;"
             )
             if self._coach_advice is None:
-                self.coach_content_lbl.setText(ready_hint or "参谋就绪 · 死亡或按 F6 自动更新战术提示")
+                self.coach_content_lbl.setText(ready_hint or "就绪 · 按 F6 推演")
         else:
             self.pill_coach_dot.setStyleSheet("color: #5B5A56; font-size: 10px;")
             self.coach_status_lbl.setText(label or ("● 未登录" if self._commercial else "● 参谋未接入"))
@@ -3923,7 +3923,7 @@ class EdgeBuildDrawer(QWidget):
         for key, zh_tag, row_w, val_lbl in rows:
             txt = (self._opening_brief_data.get(key) or "").strip()
             if txt:
-                val_lbl.setText(txt)
+                val_lbl.setText(_clip_text(txt, 18))
                 val_lbl.setToolTip(txt)
                 tip_lines.append(f"【{zh_tag}】{txt}")
                 if not first_summary:
@@ -4953,6 +4953,7 @@ class EdgeBuildDrawer(QWidget):
             if self.pill_gold_lbl.styleSheet() != p_qss:
                 self.pill_gold_lbl.setStyleSheet(p_qss)
             self.pill_item_ring.setToolTip("装备推荐已隐藏（展开点「出装:关」或右键可重开）")
+            self._render_coach_summary_text(self._coach_advice, coach_tip_chars=18, coach_sum_chars=24)
             return
         store = self._store_ref
         adv = self._coach_advice
@@ -5141,14 +5142,14 @@ class EdgeBuildDrawer(QWidget):
 
         eff_w = max(self.MIN_EXPANDED_W, self._expanded_w)
         norm_w = max(288.0, float(eff_w) / max(0.85, self._ui_scale))
-        reason_chars = max(16, int((norm_w - 104.0) / 9.5))
-        buy_chars = max(26, int((norm_w - 36.0) / 8.0))
-        eff_reason_chars = max(60, reason_chars * 2 + 16)
-        eff_buy_chars = max(72, buy_chars * 2 + 12)
-        boots_chars = max(12, int((norm_w - 130.0) / 11.5))
-        threat_chars = max(13, int((norm_w - 120.0) / 11.0))
-        coach_tip_chars = max(22, int((norm_w - 48.0) / 10.5))
-        coach_sum_chars = max(36, int((norm_w - 30.0) / 7.0))
+        reason_chars = min(18, max(12, int((norm_w - 110.0) / 11.0)))
+        buy_chars = min(24, max(20, int((norm_w - 40.0) / 9.5)))
+        eff_reason_chars = max(36, reason_chars * 2 + 6)
+        eff_buy_chars = max(46, buy_chars * 2 + 4)
+        boots_chars = max(10, int((norm_w - 135.0) / 12.0))
+        threat_chars = max(12, int((norm_w - 125.0) / 11.5))
+        coach_tip_chars = min(18, max(14, int((norm_w - 52.0) / 11.5)))
+        coach_sum_chars = min(24, max(18, int((norm_w - 40.0) / 10.5)))
         self.next_source_lbl.setVisible(eff_w >= 312)
 
         swap_rec = _extract_recommended_swap(plan)
@@ -5320,14 +5321,17 @@ class EdgeBuildDrawer(QWidget):
                 self.next_item_title_lbl.setText(f"▶ {target_label}")
             self._set_cost_badge(plan.effective_cost, plan.affordable_now, plan.gold_gap)
             self.next_source_lbl.setText("本地")
-            reason_raw = "；".join(plan.target.reasons)
+            reason_full = "；".join(plan.target.reasons)
+            reason_disp = (plan.target.reasons[0] if plan.target.reasons else "")
+            if is_full_build_swap or "卖" in reason_full or "→换" in reason_full:
+                reason_disp = reason_full
             reason_limit = (
                 eff_reason_chars
-                if (is_full_build_swap or "卖" in reason_raw or "→换" in reason_raw)
+                if (is_full_build_swap or "卖" in reason_full or "→换" in reason_full)
                 else reason_chars
             )
-            self.next_reason_lbl.setText(_clip_text(reason_raw, reason_limit))
-            self.next_reason_lbl.setToolTip(reason_raw)
+            self.next_reason_lbl.setText(_clip_text(reason_disp, reason_limit))
+            self.next_reason_lbl.setToolTip(reason_full)
 
             fb_mode = getattr(plan, "full_build_mode", "") or ""
             bak_swap_text = ""
@@ -5607,17 +5611,7 @@ class EdgeBuildDrawer(QWidget):
             self.tactical_micro_wrap.setVisible(want_micro)
 
         # Ultra-concise Coach Tactical Tip (ZERO stale 3-card tips after picker closed!)
-        if adv is not None:
-            lines: list[str] = []
-            if self._picker_active and adv.augment_pick_advice:
-                lines.append(f"【三选一】{_clip_text(adv.augment_pick_advice, coach_tip_chars)}")
-            if adv.tactical_summary:
-                lines.append(_clip_text(adv.tactical_summary, coach_sum_chars))
-            elif not lines and adv.next_items:
-                lines.append(" · ".join(_short_item_name(it.name) for it in adv.next_items[:3]))
-            txt = "\n".join(lines) if lines else "参谋已同步当前局势"
-            self.coach_content_lbl.setText(txt)
-            self.coach_content_lbl.setToolTip(adv.tactical_summary or adv.augment_pick_advice or txt)
+        self._render_coach_summary_text(adv, coach_tip_chars=coach_tip_chars, coach_sum_chars=coach_sum_chars)
 
         # P0-7: 1-line next_augment_goal capsule (shown only when non-empty and < 4 augments)
         raw_goal = str(getattr(adv, "next_augment_goal", "") or "").strip() if adv is not None else ""
@@ -5638,6 +5632,26 @@ class EdgeBuildDrawer(QWidget):
                 self.next_aug_goal_lbl.setToolTip("")
             if not self.next_aug_goal_lbl.isHidden():
                 self.next_aug_goal_lbl.hide()
+
+    def _render_coach_summary_text(
+        self,
+        adv: CoachAdvicePayload | None,
+        *,
+        coach_tip_chars: int = 18,
+        coach_sum_chars: int = 24,
+    ) -> None:
+        if adv is None:
+            return
+        lines: list[str] = []
+        if self._picker_active and adv.augment_pick_advice:
+            lines.append(f"【选卡】{_clip_text(adv.augment_pick_advice, coach_tip_chars)}")
+        if adv.tactical_summary:
+            lines.append(_clip_text(adv.tactical_summary, coach_sum_chars))
+        elif not lines and adv.next_items:
+            lines.append(" · ".join(_short_item_name(it.name) for it in adv.next_items[:3]))
+        txt = "\n".join(lines) if lines else "已同步"
+        self.coach_content_lbl.setText(txt)
+        self.coach_content_lbl.setToolTip(adv.tactical_summary or adv.augment_pick_advice or txt)
 
     def _set_cost_badge(self, eff_cost: int, affordable: bool, gap: int) -> None:
         self._cost_badge_state = (eff_cost, affordable, gap) if eff_cost > 0 else None
@@ -5683,7 +5697,7 @@ class EdgeBuildDrawer(QWidget):
 
         m = self._metrics()
         if not steps:
-            empty = QLabel("◇ 进局后生成图标路线")
+            empty = QLabel("进局生成路线")
             empty.setStyleSheet(
                 f"border: none; background: transparent; color: #64748B; font-size: {m.font_px(10)}px;"
             )
@@ -5804,7 +5818,7 @@ class EdgeBuildDrawer(QWidget):
 
         m = self._metrics()
         if not self._selected_augments:
-            empty = QLabel("◇ 选卡后自动记入")
+            empty = QLabel("选卡自动记入")
             empty.setStyleSheet(
                 f"border: none; background: transparent; color: #64748B; font-size: {m.font_px(10)}px;"
             )

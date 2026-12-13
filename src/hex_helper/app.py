@@ -11485,7 +11485,7 @@ class HexHelperController:
                     self._last_smart_gate_skip_detail = str(skip_detail or "")
                 logger.info("Smart picker gate: clear local winner (%s); skipping redundant cloud AI", skip_detail)
                 self.edge_drawer.set_coach_pending(False)
-                self._last_picker_gate_skipped_hint = "◈ 胜率断层领先 · AI 自动跳过（已省积分）"
+                self._last_picker_gate_skipped_hint = "◈ 胜率领先 · 跳过 AI"
                 if (
                     self.sm.state == GameState.AUGMENT_PICKING
                     and self.sm.active_cards
@@ -11993,12 +11993,12 @@ class HexHelperController:
                     fast_death=True,
                 )
                 if direct_provider == "openai":
-                    pending_lbl = f"⏳ OpenAI ({self.cfg.resolved_openai_model()[:16]}) 推演中…"
+                    pending_lbl = "⏳ OpenAI 推演中…"
                 elif direct_provider == "agy_cli":
-                    pending_lbl = f"⏳ AGY CLI ({self.cfg.resolved_agy_model()[:14] or '默认'}) 推演中…"
+                    pending_lbl = "⏳ AGY 推演中…"
                 else:
                     short_m = eff_model.replace("gemini-", "G")
-                    pending_lbl = f"⏳ {short_m} ({eff_lvl}) 推演中…"
+                    pending_lbl = f"⏳ {short_m} 推演中…"
                 if reason != "pre_death_warmup" or self._latest_advice is None:
                     self.edge_drawer.set_coach_pending(True, pending_label=pending_lbl)
                 _register_dispatched_id()

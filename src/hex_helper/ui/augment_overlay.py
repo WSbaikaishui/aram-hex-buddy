@@ -272,7 +272,7 @@ class _SingleBadgeCard(QFrame):
             d_hint.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-size: 11px;")
             lay.addWidget(d_hint)
         elif item.is_transmute:
-            tx_lbl = QLabel("⚡ 质变符文 · 选后自动二次识别")
+            tx_lbl = QLabel("⚡ 质变 · 自动识别")
             tx_lbl.setStyleSheet(
                 "background-color: rgba(58, 20, 74, 210); border: 1px solid #D946EF; "
                 "border-radius: 2px; padding: 2px 6px; color: #F5D0FE; font-size: 10px; font-weight: bold;"
@@ -304,7 +304,7 @@ class _SingleBadgeCard(QFrame):
             )
             lay.addWidget(sp_lbl)
         elif item.uncertain:
-            u_lbl = QLabel("◇ 识别待确认 · 按 F2 重扫")
+            u_lbl = QLabel("◇ 按 F2 重扫")
             u_lbl.setStyleSheet("border: none; background: transparent; color: #FDBA74; font-size: 11px;")
             lay.addWidget(u_lbl)
 
@@ -517,7 +517,7 @@ class AugmentBadgesOverlay(QWidget):
         is_gate_saved = False
         show_shimmer = False
         if coach_augment_tip:
-            tip_clean = coach_augment_tip.strip()
+            tip_clean = " ".join(coach_augment_tip.strip().split())
             is_reroll_warn = bool(
                 tip_clean.startswith("🎲")
                 or ("骰子" in tip_clean)
@@ -525,15 +525,18 @@ class AugmentBadgesOverlay(QWidget):
             )
             if is_reroll_warn:
                 body = tip_clean.lstrip("🎲").strip() or tip_clean
-                banner_text = f"🎲 AI 参谋：{body}"
+                if len(body) > 22:
+                    body = body[:21] + "…"
+                banner_text = f"🎲 AI：{body}"
             else:
-                banner_text = f"◈ AI 参谋：{coach_augment_tip}"
+                tip_short = tip_clean if len(tip_clean) <= 22 else (tip_clean[:21] + "…")
+                banner_text = f"◈ AI：{tip_short}"
         elif reroll_banner:
-            banner_text = f"🎲 {reroll_banner}" + ("  ·  AI 复核中…" if coach_pending else "")
+            banner_text = f"🎲 {reroll_banner}" + (" · AI 复核中…" if coach_pending else "")
             is_reroll_warn = True
             show_shimmer = bool(coach_pending)
         elif coach_pending:
-            banner_text = "◈ AI 参谋正结合敌我 10 人阵容实时推演..."
+            banner_text = "◈ AI 推演中…"
             show_shimmer = True
         elif gate_skipped_hint:
             # Paid/trial-only transparent cost-saving feedback (strictly empty for free/0-credit users)

@@ -793,6 +793,19 @@ def test_drawer_toggle_build_recs_off_hides_item_cards_and_persists_config(tmp_p
         assert drawer.roadmap_card.isHidden()
         assert not drawer.aug_frame.isHidden()
 
+        # AI coach tactical summary still updates concisely even when item recs are off
+        from hex_helper.bridge.protocol import CoachAdvicePayload
+
+        drawer.set_coach_advice(
+            CoachAdvicePayload(
+                request_id="req-concise",
+                tactical_summary="先打前排控爆发再切后排输出位避免被对方刺客直接秒杀",
+            ),
+            allow_auto_expand=False,
+        )
+        assert "先打前排" in drawer.coach_content_lbl.text()
+        assert len(drawer.coach_content_lbl.text()) <= 24
+
         # Re-enabling restores build cards immediately
         drawer._toggle_build_recs_clicked()
         assert toggled == [False, True]

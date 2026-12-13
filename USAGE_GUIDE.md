@@ -7,7 +7,7 @@
 
 ## 一、下载与启动（1 分钟搞定）
 
-1. 将下载的 **`HexHelper_v1.6.1-personal_win64_portable.zip`** 解压到任意**不含特殊符号的文件夹**（例如 `D:\Tools\HexHelper\`，不要直接在压缩包里双击运行）。
+1. 将下载的 **`HexHelper_v1.6.2-personal_win64_portable.zip`** 解压到任意**不含特殊符号的文件夹**（例如 `D:\Tools\HexHelper\`，不要直接在压缩包里双击运行）。
 2. 进入解压后的目录，双击 **`HexHelper.exe`** 启动。
    * 如果 Windows Defender / SmartScreen 提示“未知发布者”，点 **更多信息 → 仍要运行**（自编译未买商业代码签名证书的正常现象）。
    * 如果游戏客户端是以管理员权限运行的（如部分 WeGame 启动场景），建议右键 `HexHelper.exe` → **以管理员身份运行**，避免热键或置顶浮窗被遮挡。
