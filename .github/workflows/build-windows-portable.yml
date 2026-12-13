@@ -67,6 +67,32 @@ jobs:
             --edition dev `
             --seed-cache-dir build/seed_cache
 
+      - name: Smoke-boot frozen HexHelper.exe on Windows
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          HEX_HELPER_DATA_DIR: ${{ runner.temp }}\hex_smoke_appdata
+          HEX_SINGLE_INSTANCE_MUTEX: Local\HexHelperSmokeBootTest
+        run: |
+          $exe = Resolve-Path "dist\HexHelper\HexHelper.exe"
+          $report = Join-Path $env:RUNNER_TEMP "smoke_report.json"
+          if (Test-Path $report) { Remove-Item $report -Force }
+          $p = Start-Process -FilePath $exe -ArgumentList "--no-wizard","--minimized","--smoke-boot-check","--smoke-report-out",$report -Wait -PassThru
+          if (Test-Path $report) { Get-Content $report -Raw | Write-Host }
+          $logFile = Join-Path $env:HEX_HELPER_DATA_DIR "logs\hex_helper.log"
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $logFile) { Get-Content $logFile -Tail 80 | Write-Host }
+            throw "Frozen HexHelper.exe smoke-boot failed with exit code $($p.ExitCode)"
+          }
+          if (-not (Test-Path $report)) {
+            throw "Smoke-boot report missing: $report"
+          }
+          $parsed = Get-Content $report -Raw | ConvertFrom-Json
+          if (-not $parsed.ok) {
+            throw "Smoke-boot reported failure: $($parsed.error)"
+          }
+          Write-Host "Frozen HexHelper.exe smoke-boot PASSED (patch=$($parsed.dataset_patch), modules=$($parsed.verified_modules -join ', '))"
+
       - name: Compute SHA-256 checksum
         shell: pwsh
         run: |

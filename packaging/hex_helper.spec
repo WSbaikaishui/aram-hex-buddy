@@ -90,7 +90,13 @@ if _INCLUDE_DIRECT_GEMINI:
     datas += genai_datas
     binaries += genai_bins
     hiddenimports += genai_hidden
-    hiddenimports += ["pydantic", "pydantic_core", "anyio", "websockets"]
+    hiddenimports += [
+        "pydantic",
+        "pydantic_core",
+        "anyio",
+        "websockets",
+        "hex_helper.bridge.agent_bridge",
+    ]
 
 excludes = [
     *(
@@ -102,6 +108,7 @@ excludes = [
             "google.api_core",
             "google.protobuf",
             "googleapis_common_protos",
+            "hex_helper.bridge.agent_bridge",
         ]
         if not _INCLUDE_DIRECT_GEMINI
         else ["google.generativeai"]
@@ -112,7 +119,6 @@ excludes = [
     "hex_helper.devlab.schema",
     "hex_helper.devlab.ui_observer",
     "hex_helper.devlab.__main__",
-    "hex_helper.bridge.agent_bridge",
     "pytest",
     "_pytest",
     "tkinter",
@@ -196,11 +202,10 @@ a = Analysis(
     optimize=0,
 )
 
-# Defensive strip: keep devlab/agent_bridge out of packaged builds, and strip google.* only in commercial builds
+# Defensive strip: keep devlab out of packaged builds, and strip google.* / agent_bridge only in commercial builds
 _forbidden_exact = {
     "devlab",
     "hex_helper.devlab",
-    "hex_helper.bridge.agent_bridge",
 }
 _forbidden_prefixes = (
     "hex_helper.devlab.",
@@ -209,7 +214,6 @@ _forbidden_prefixes = (
     "devlab.",
     "devlab/",
     "devlab\\",
-    "hex_helper.bridge.agent_bridge.",
 )
 _forbidden_data_tokens = (
     "hex_helper/devlab",
@@ -217,14 +221,18 @@ _forbidden_data_tokens = (
     "/devlab/",
     "/devlab.",
     "flight_recorder",
-    "hex_helper/bridge/agent_bridge",
-    "/agent_bridge.",
-    "/agent_bridge/",
 )
 if not _INCLUDE_DIRECT_GEMINI:
-    _forbidden_exact.add("google")
-    _forbidden_prefixes += ("google.", "google/", "google\\", "genai")
-    _forbidden_data_tokens += ("google/genai", "google_genai", "google/auth")
+    _forbidden_exact.update({"google", "hex_helper.bridge.agent_bridge"})
+    _forbidden_prefixes += ("google.", "google/", "google\\", "genai", "hex_helper.bridge.agent_bridge.")
+    _forbidden_data_tokens += (
+        "google/genai",
+        "google_genai",
+        "google/auth",
+        "hex_helper/bridge/agent_bridge",
+        "/agent_bridge.",
+        "/agent_bridge/",
+    )
 
 
 def _is_forbidden_commercial_module(mod_name: str) -> bool:
@@ -240,10 +248,13 @@ def _is_forbidden_commercial_data(data_name: str) -> bool:
     norm = str(data_name).lower().replace("\\", "/")
     if any(part in norm for part in _forbidden_data_tokens):
         return True
-    return norm.startswith(("devlab/", "devlab.", "agent_bridge.", "agent_bridge/")) or norm in (
-        "devlab",
-        "agent_bridge",
-    )
+    if norm.startswith(("devlab/", "devlab.")) or norm == "devlab":
+        return True
+    if not _INCLUDE_DIRECT_GEMINI and (
+        norm.startswith(("agent_bridge.", "agent_bridge/")) or norm == "agent_bridge"
+    ):
+        return True
+    return False
 
 
 a.pure = [

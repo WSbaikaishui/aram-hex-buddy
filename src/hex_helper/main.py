@@ -110,6 +110,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip the first-run setup wizard dialog on startup",
     )
     parser.add_argument(
+        "--smoke-boot-check",
+        action="store_true",
+        help="Initialize full HexHelperController (non-commercial + bundled modules), shut down cleanly, and exit",
+    )
+    parser.add_argument(
+        "--smoke-report-out",
+        default="",
+        help="Optional JSON output path for --smoke-boot-check verification",
+    )
+    parser.add_argument(
         "--devlab",
         action="store_true",
         help="Enable local DevLab flight recorder (non-commercial dev builds only)",
@@ -218,9 +228,53 @@ def main(argv: list[str] | None = None) -> int:
         controller = HexHelperController(qt_app, **controller_kwargs)
         port_info = controller.bridge.bound_port if controller.bridge is not None else "cloud"
         logger.info("HexHelper started successfully (mode=%s)", port_info)
+        if args.smoke_boot_check:
+            import importlib
+
+            verified_modules: list[str] = []
+            for mod_name in (
+                "hex_helper.scoring.stat_anvil",
+                "hex_helper.coach.external_providers",
+                *(
+                    ("hex_helper.bridge.agent_bridge", "google.genai")
+                    if not is_commercial_edition()
+                    else ()
+                ),
+            ):
+                importlib.import_module(mod_name)
+                verified_modules.append(mod_name)
+            smoke_info = {
+                "ok": True,
+                "commercial": is_commercial_edition(),
+                "bridge_port": port_info,
+                "verified_modules": verified_modules,
+                "dataset_patch": (
+                    controller.store.descriptor.patch
+                    if controller.store.descriptor is not None
+                    else ""
+                ),
+            }
+            if args.smoke_report_out:
+                out_p = Path(args.smoke_report_out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(smoke_info, ensure_ascii=False, indent=2), encoding="utf-8")
+            controller.shutdown()
+            ctypes.windll.kernel32.CloseHandle(mutex)
+            return 0
     except Exception as exc:
         logger.exception("HexHelper failed during startup")
-        _show_fatal_box("HexHelper 启动失败", f"启动异常：{exc}\n请查看日志：{get_app_data_dir() / 'logs' / 'hex_helper.log'}")
+        if args.smoke_boot_check and args.smoke_report_out:
+            out_p = Path(args.smoke_report_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        if not args.smoke_boot_check:
+            _show_fatal_box(
+                "HexHelper 启动失败",
+                f"启动异常：{exc}\n请查看日志：{get_app_data_dir() / 'logs' / 'hex_helper.log'}",
+            )
         ctypes.windll.kernel32.CloseHandle(mutex)
         return 1
 
