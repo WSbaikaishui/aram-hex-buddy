@@ -317,7 +317,7 @@ COACH_SYSTEM_INSTRUCTION = """LOL海克斯(26.23)极简参谋。直给结论短�
 2b.追卡:<4槽依next_aug_pool填next_augment_goal(<=12字);余""。
 3.路线:守committed_build_plan/selected_archetype(allow_overhaul=false仅锁slot1/locked_next_item,重AP/AD/控/疗时2-5格可插队),禁owned_complete/互锁(穿甲/法穿/九头蛇/救主/献祭/咒刃/法盾)/互斥;满暴禁余暴(无尽/破甲重伤外);1004回归基本功禁R,与ULT_CYCLE(终极刷新/终极唤醒/奥术公理/海克斯科技灵魂等)双向互斥禁并选;选1004禁推6696/3118/3050/2512/3073。
 4.特流:爽感优先,special_augment_builds守force/core避avoid,前3件忌插防辅。
-5.数据:依Top/comp_summary补重伤破盾抗保。
+5.数据:依Top/comp_summary补重伤破盾抗保;重伤优先800G小件(3123死刑宣告/3916湮灭宝珠/3076棘刺背心)卡着即可,有小件后直出核心大件,非最后1格或暴击AD兼需穿甲(3033)不急合链锯剑/鬼书/反甲大件。
 6.控字:item_glossary(4位);next_items[0]下件(reason<=10字,换<=24字),[1]次选;buy_now<=16字含散(换<=30字);build_path大件(2-5,禁鞋散);tactical_summary<=16字。
 7.满格:full_6_complete/full_5_plus_boots禁第7件,审full_build_swap_analysis与敌;护protected_items(3049高甲/满泪/3084心之钢/核心),prefer_elixir=true/无急缺/全核则"满格合剂"(2139巫术/2140愤怒/2138钢铁,build_path=[])言保6核;有replaceable_items且敌缺急(5+鞋够钱)才priority="必须换装",禁核换同质伤吸(3087→3146),用"卖【原装备全名】→换【新装备全名】：{短理由}"。
 8.开局:仅game_start填opening_brief(lobby_scout/comp_summary+1400G,三项各<=12字),余{}。
@@ -351,7 +351,7 @@ MIDGAME_PIVOT_PROMPT = """LOL海克斯(26.23)局内变阵参谋。仅输出合�
 2. 槽位防抖：allow_overhaul=false时保持locked_next_item在next_items[0]，除非敌高回复/高护盾/单系爆发急缺反制且我方无人补位；仅重排build_path第2-5格。
 3. 硬禁：严禁owned_complete、商店互斥装、forbid_slot1首件；warmog_hp_gap>0禁推狂徒(3083)；选1004禁推6696/3118/3050/2512/3073；装备ID取自local_engine_top_items或item_glossary。
 4. 满格：full_6_complete/full_5_plus_boots禁第7件，prefer_elixir=true或无急缺推合剂(2138/2139/2140)；换装填swap_sell_id并在reason写"卖X换Y：短理由"(<=22字)。
-5. 若含match_headliner(本局乐队/头牌模式)，结合模式规则调整出装与团战要点。
+5. 若含match_headliner(本局乐队/头牌模式)，结合模式规则调整出装与团战要点；重伤优先800G小件(3123/3916/3076)卡着即可，非最后1格或暴击AD兼需穿甲(3033)不急合鬼书/链锯剑/反甲大件。
 6. 契约：禁算buy_now散件差价；next_items常规reason<=10字；next_augment_goal(<=12字或4槽填"")；tactical_summary<=16字。"""
 
 

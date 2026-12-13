@@ -1317,6 +1317,7 @@ class HexHelperController:
         self._last_next_plan: NextBuyPlan | None = None
         self._applied_data_band_mode: str = self._current_data_band_mode()
         self._overlays_hidden_by_user = False
+        self._drawer_hidden_by_user = False
 
         # Vision (WS-1: offload ScreenCapturer/WinRT OCR/Plan B onto persistent MTA HexVisionWorker)
         self._is_mocked_vision = (ScreenCapturer is not _ORIG_SCREEN_CAPTURER) or (
@@ -2803,6 +2804,7 @@ class HexHelperController:
                 self.combo_overlay.set_expanded(False)
             return
         self._overlays_hidden_by_user = False
+        self._drawer_hidden_by_user = False
         self.edge_drawer.set_expanded(True)
         if not self.edge_drawer.isVisible():
             self._mark_overlay_open("edge_drawer", "hotkey_show")
@@ -2839,9 +2841,11 @@ class HexHelperController:
     def _toggle_drawer_from_tray(self) -> None:
         self._overlays_hidden_by_user = False
         if self.edge_drawer.isVisible():
+            self._drawer_hidden_by_user = True
             self._mark_overlay_close("edge_drawer", "tray_hide")
             self.edge_drawer.hide()
         else:
+            self._drawer_hidden_by_user = False
             self._mark_overlay_open("edge_drawer", "tray_show")
             self.edge_drawer.set_expanded(True)
             self.edge_drawer.show_overlay()
@@ -2855,9 +2859,11 @@ class HexHelperController:
             )
         self._overlays_hidden_by_user = False
         if self.edge_drawer.isVisible():
+            self._drawer_hidden_by_user = True
             self._mark_overlay_close("edge_drawer", "lookup_btn_hide")
             self.edge_drawer.hide()
         else:
+            self._drawer_hidden_by_user = False
             self._mark_overlay_open("edge_drawer", "lookup_btn")
             self.edge_drawer.set_expanded(True)
             self.edge_drawer.show_overlay()
@@ -2885,6 +2891,7 @@ class HexHelperController:
 
     def _toggle_drawer_hotkey(self) -> None:
         self._overlays_hidden_by_user = False
+        self._drawer_hidden_by_user = False
         if not self.edge_drawer.isVisible():
             self._mark_overlay_open("edge_drawer", "hotkey_show")
             self.edge_drawer.set_expanded(True)
@@ -2907,7 +2914,8 @@ class HexHelperController:
         save_config(self.cfg)
 
     def _on_drawer_closed_by_user(self) -> None:
-        self._overlays_hidden_by_user = True
+        # Only hide the right-edge drawer itself; never kill augment picker badges or combo sidebar!
+        self._drawer_hidden_by_user = True
         self._mark_overlay_close("edge_drawer", "user_close")
 
     def _toggle_combo_from_tray(self) -> None:
@@ -2992,6 +3000,7 @@ class HexHelperController:
             self.combo_overlay.hide()
         else:
             self._champ_closed_by_user_in_session = False
+            self._drawer_hidden_by_user = False
             if self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING):
                 self._mark_overlay_open("edge_drawer", "hotkey_show")
                 self.edge_drawer.show_overlay()
@@ -8290,6 +8299,7 @@ class HexHelperController:
             self.sm.is_degraded_2999 = True
         if eff.state_changed and self.sm.state == GameState.IN_GAME:
             self._overlays_hidden_by_user = False
+            self._drawer_hidden_by_user = False
             self._combo_hidden_by_user = False
             self._champ_closed_by_user_in_session = False
             self._latest_advice = None
@@ -8434,14 +8444,16 @@ class HexHelperController:
                 self.combo_overlay.set_target_screen(game_scr)
         game_fg = True if game_rect is None else self._is_game_or_overlay_foreground(game_rect.hwnd)
         if not self._overlays_hidden_by_user and game_fg:
-            if eff.auto_peek_drawer and self.cfg.auto_peek_on_death:
-                self._mark_overlay_open("edge_drawer", "auto_death_peek")
-                self.edge_drawer.set_expanded(True)
-            elif eff.auto_collapse_drawer and self.cfg.auto_peek_on_death:
-                self.edge_drawer.set_expanded(False)
-            if not self.edge_drawer.isVisible():
-                self._mark_overlay_open("edge_drawer", "auto_match_start")
-                self.edge_drawer.show_overlay()
+            drawer_hidden = bool(getattr(self, "_drawer_hidden_by_user", False))
+            if not drawer_hidden:
+                if eff.auto_peek_drawer and self.cfg.auto_peek_on_death:
+                    self._mark_overlay_open("edge_drawer", "auto_death_peek")
+                    self.edge_drawer.set_expanded(True)
+                elif eff.auto_collapse_drawer and self.cfg.auto_peek_on_death:
+                    self.edge_drawer.set_expanded(False)
+                if not self.edge_drawer.isVisible():
+                    self._mark_overlay_open("edge_drawer", "auto_match_start")
+                    self.edge_drawer.show_overlay()
             if (
                 self.cfg.combo_overlay_enabled
                 and not self._combo_hidden_by_user

@@ -124,9 +124,9 @@ _PASSIVE_TANK_COUNTER_ITEMS: frozenset[str] = frozenset(
 PROFILE_COUNTER_ITEMS: dict[str, tuple[str, ...]] = {
     "AD": ("3033", "6609", "3036", "3153", "3156", "3053", "3091", "6695", "3139", "6333", "3026", "3123"),
     "AP": ("3165", "3135", "3137", "6653", "4645", "3157", "3102", "3916"),
-    "TANK": ("3075", "2504", "4401", "3143", "3110", "3065", "3084", "2502", "8020"),
+    "TANK": ("3075", "3076", "2504", "4401", "3143", "3110", "3065", "3084", "2502", "8020"),
     "SUPPORT": ("6617", "2526", "3107", "3222", "3504", "6616", "6621", "4011", "3165", "3916", "3190", "3157"),
-    "HYBRID": ("3153", "3115", "6653", "3165", "3033", "3157", "3091", "3156", "6333", "3102"),
+    "HYBRID": ("3153", "3115", "6653", "3165", "3033", "3157", "3091", "3156", "6333", "3102", "3916", "3123"),
 }
 
 LATE_STACKER_ITEM_IDS: frozenset[str] = frozenset(
@@ -217,7 +217,8 @@ MAGIC_ONLY_ITEMS = {"3135", "3137", "3165", "3916"}
 MR_DEFENSE_ITEMS = {"3156", "3091", "3102", "2504", "4401", "3065", "3139"}
 ARMOR_DEFENSE_ITEMS = {"3157", "6333", "3075", "3143", "3110", "3026", "2502"}
 QSS_CC_ITEMS = {"3139", "3140", "3102", "3814"}
-GRIEVOUS_WOUNDS_ITEMS: frozenset[str] = frozenset({"3033", "3165", "6609", "3075", "3123", "3916"})
+GW_COMPONENT_ITEMS: frozenset[str] = frozenset({"3123", "3916", "3076"})
+GRIEVOUS_WOUNDS_ITEMS: frozenset[str] = frozenset({"3033", "3165", "6609", "3075", "3123", "3916", "3076"})
 OFFENSIVE_GW_ITEMS: frozenset[str] = frozenset({"3033", "6609", "3123", "3165", "3916"})
 SHIELD_BREAK_ITEMS: frozenset[str] = frozenset({"6695"})
 _STARTER_GUARDIAN_IDS: frozenset[str] = frozenset({"3112", "2051", "3184", "3177"})
@@ -2643,6 +2644,8 @@ def optimize_next_items(
         and (store.get_item_info(i).category == "complete_equipment" or store.get_item_info(i).gold >= 2200)
         for i in my_items
     )
+    player_has_gw_component = any(normalize_item_id(i) in GW_COMPONENT_ITEMS for i in my_items)
+    player_has_any_gw = player_has_gw_complete or player_has_gw_component
 
     def add_candidate(iid: str) -> None:
         norm = canonicalize_item_id(iid)
@@ -2665,12 +2668,12 @@ def optimize_next_items(
         info = store.get_item_info(norm)
         if not info.name or info.name.startswith("装备#"):
             return
-        if norm in ("3123", "3916") and player_has_gw_complete:
+        if norm in GW_COMPONENT_ITEMS and player_has_gw_complete:
             return
         # Skip boots/consumables unless explicitly a counter component (800G GW / 1300G QSS) or special DB item
         if (
             info.category != "complete_equipment"
-            and norm not in ("3123", "3916", "3140")
+            and norm not in ("3123", "3916", "3076", "3140")
             and norm not in special_exempt
             and norm not in warmog_cod.exempt_ids
             and info.gold < 2200
@@ -2708,8 +2711,10 @@ def optimize_next_items(
 
     # Add situational counter items for the hero's profile when threats are present
     for cid in PROFILE_COUNTER_ITEMS.get(profile, ()):
-        # Only add cheap GW components if healing threat & no ally GW & low gold
-        if cid in ("3123", "3916") and not (threat.enemy_heal_score >= 1.8 and not threat.ally_has_grievous):
+        # Only add cheap 800G GW components when healing threat & no ally/self GW & before late-slot finish
+        if cid in GW_COMPONENT_ITEMS and not (
+            threat.enemy_heal_score >= 1.8 and not threat.ally_has_grievous and not player_has_any_gw and owned_complete_count < 4
+        ):
             continue
         add_candidate(cid)
 
@@ -2745,6 +2750,7 @@ def optimize_next_items(
 
     player_has_mr_defense = bool(owned_norm_set & (MR_DEFENSE_ITEMS | {"3053"}))
 
+    has_gw_comp_candidate = any(cid in GW_COMPONENT_ITEMS for cid in candidate_ids)
     # Pre-pass: compute candidate base scores and detect hero-level negative offset across mainstream staples
     precomputed: dict[str, tuple[ItemStaticInfo, Any, int, float | None, float, float, bool, bool, bool, bool]] = {}
     mainstream_bases: list[float] = []
@@ -3137,36 +3143,55 @@ def optimize_next_items(
         )
         eff_def_scale = def_scale * fun_def_mult
 
-        # 3. Grievous Wounds vs High Healing (with ally deduplication & non-crit bruiser 6609 preference!)
+        # 3. Grievous Wounds vs High Healing (prefer 800G GW components before late slots; ally/self deduplication!)
         if threat.enemy_heal_score >= 1.8:
             if info.has_grievous or iid in GRIEVOUS_WOUNDS_ITEMS:
-                if not threat.ally_has_grievous:
-                    if is_non_crit_ad_bruiser and iid == "6609":
-                        _gw_add = 6.2
-                        reasons.append("敌方高回复，近战战士优先链锯剑重伤")
-                    elif is_non_crit_ad_bruiser and iid == "3033":
-                        _gw_add = 1.4
-                        reasons.append("非暴击战士慎出凡性，优先链锯剑重伤")
-                    elif iid == "3075":
-                        _gw_add = 5.8 * eff_def_scale
-                        reasons.append(
-                            "敌方高回复，流派核心成型后补反甲重伤"
-                            if fun_def_mult < 1.0
-                            else "敌方高回复且我方尚无重伤"
-                        )
-                    else:
-                        _gw_add = 5.8 if iid not in ("3123", "3916") else (4.8 if my_gold < 2200 else 2.0)
-                        reasons.append("敌方高回复且我方尚无重伤")
-                    score += _gw_add
-                    if collect_breakdown:
-                        antiheal_pos_delta = _gw_add
-                    tags.append("必出重伤")
-                else:
+                if threat.ally_has_grievous:
                     score -= 1.8
                     if collect_breakdown:
                         antiheal_pen_delta = -1.8
                         penalty_delta -= 1.8
                     reasons.append("队友已有重伤，优先级下调")
+                elif player_has_any_gw and owned_complete_count < 4:
+                    # Already holding 800G GW component (3123/3916/3076): sit on it and finish core items first
+                    score -= 0.8
+                    if collect_breakdown:
+                        antiheal_pen_delta = -0.8
+                        penalty_delta -= 0.8
+                    reasons.append("已有重伤小件，先出核心大件")
+                else:
+                    prefer_800g_gw = has_gw_comp_candidate and owned_complete_count < 4
+                    crit_adc_wants_3033 = (
+                        iid == "3033"
+                        and not is_non_crit_ad_bruiser
+                        and (has_high_armor_tank or threat.enemy_armor_score >= 1.8)
+                        and my_gold >= 2600
+                    )
+                    if iid in GW_COMPONENT_ITEMS:
+                        _gw_add = 6.8 if owned_complete_count < 4 else 2.2
+                        reasons.append("800G重伤小件即可，别急合大件")
+                    elif crit_adc_wants_3033:
+                        _gw_add = 5.8
+                        reasons.append("敌方高回高甲，凡性穿甲重伤一体")
+                    elif prefer_800g_gw:
+                        _gw_add = 1.0 if (is_non_crit_ad_bruiser and iid == "3033") else 1.2
+                        reasons.append("先买800G重伤小件，大件留最后补")
+                    elif is_non_crit_ad_bruiser and iid == "6609":
+                        _gw_add = 6.2
+                        reasons.append("敌方高回复，后期补链锯剑重伤")
+                    elif is_non_crit_ad_bruiser and iid == "3033":
+                        _gw_add = 1.4
+                        reasons.append("非暴击战士慎出凡性")
+                    elif iid == "3075":
+                        _gw_add = 5.8 * eff_def_scale
+                        reasons.append("敌方高回复，后期补反甲重伤" if fun_def_mult < 1.0 else "敌方高回复缺重伤")
+                    else:
+                        _gw_add = 5.8
+                        reasons.append("敌方高回复缺重伤")
+                    score += _gw_add
+                    if collect_breakdown:
+                        antiheal_pos_delta = _gw_add
+                    tags.append("必出重伤")
             elif iid == "3036" and threat.ally_has_grievous and threat.enemy_armor_score >= 1.5:
                 score += 2.2
                 if collect_breakdown:
@@ -4254,8 +4279,11 @@ def build_next_buy_plan(
     path_ids: list[str] = []
     path_names: list[str] = []
     has_gw_in_path = any(
-        store.get_item_info(i).has_grievous
-        and (store.get_item_info(i).category == "complete_equipment" or store.get_item_info(i).gold >= 2200)
+        (
+            store.get_item_info(i).has_grievous
+            and (store.get_item_info(i).category == "complete_equipment" or store.get_item_info(i).gold >= 2200)
+        )
+        or (normalize_item_id(i) in GW_COMPONENT_ITEMS and inv.complete_count < 4)
         for i in my_items
     )
     def _try_append_path_item(cand_id: str, cand_name: str = "") -> bool:

@@ -895,6 +895,72 @@ def test_manual_f6_never_silent_on_unlocked_or_unconfigured(tmp_path: Path, monk
         assert drawer.is_expanded is True
         assert "锁定英雄" in drawer.coach_content_lbl.text()
         assert drawer._coach_auto_collapse_timer.isActive() is True
+
+        # Closing right drawer only hides drawer itself, never global overlays (picker badges stay alive)
+        ctl._drawer_hidden_by_user = False
+        ctl._mark_overlay_close = lambda *_a, **_kw: None
+        ctl._on_drawer_closed_by_user()
+        assert ctl._drawer_hidden_by_user is True
+        assert ctl._overlays_hidden_by_user is False
     finally:
         drawer.close()
         drawer.deleteLater()
+
+
+def test_grievous_wounds_prefers_800g_component_over_full_item_early(tmp_path: Path) -> None:
+    from hex_helper.data.provider import DatasetDescriptor
+    from hex_helper.data.static_assets import ItemStaticInfo, StaticAssetsManager
+    from hex_helper.data.store import DataStore
+    from hex_helper.game.models import PlayerLiveInfo
+    from hex_helper.scoring.matchup_optimizer import optimize_next_items
+
+    ds_dir = tmp_path / "ds_gw"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    (ds_dir / "meta.json").write_text(json.dumps({"patch": "16.24", "mode": "normal", "matches": 100000}), encoding="utf-8")
+    (ds_dir / "heroes.json").write_text(json.dumps({"99": {"name": "拉克丝", "games": 50000, "wins": 26500, "win_rate": 0.53}}), encoding="utf-8")
+    (ds_dir / "augments.json").write_text("{}", encoding="utf-8")
+    (ds_dir / "hero_augments.json").write_text("{}", encoding="utf-8")
+    (ds_dir / "hero_spells.json").write_text("{}", encoding="utf-8")
+    (ds_dir / "core_builds.json").write_text(json.dumps({"99": [{"items": ["6655", "4645", "3089"], "ordered": True, "games": 20000, "wins": 11000, "win": 0.55, "pick": 0.4}]}), encoding="utf-8")
+    (ds_dir / "hero_augment_items.json").write_text("{}", encoding="utf-8")
+    (ds_dir / "hero_item_recommendations.json").write_text(
+        json.dumps(
+            {
+                "99": {
+                    "6655": {"games": 20000, "wins": 10800, "win_rate": 0.54},
+                    "4645": {"games": 18000, "wins": 9720, "win_rate": 0.54},
+                    "3089": {"games": 16000, "wins": 8960, "win_rate": 0.56},
+                    "3165": {"games": 9000, "wins": 4590, "win_rate": 0.51},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ds_dir / "item_metadata.json").write_text("{}", encoding="utf-8")
+
+    static = StaticAssetsManager(tmp_path, fetcher=lambda _u: b"{}")
+    static.items = {
+        "6655": ItemStaticInfo("6655", "卢登的伙伴", 2850, ("SpellDamage",), {"FlatMagicDamageMod": 100.0}, "", "complete_equipment"),
+        "4645": ItemStaticInfo("4645", "影焰", 3200, ("SpellDamage",), {"FlatMagicDamageMod": 115.0}, "", "complete_equipment"),
+        "3089": ItemStaticInfo("3089", "灭世者的死亡之帽", 3600, ("SpellDamage",), {"FlatMagicDamageMod": 130.0}, "", "complete_equipment"),
+        "3165": ItemStaticInfo("3165", "莫雷洛秘典", 2850, ("SpellDamage", "Health"), {"FlatMagicDamageMod": 75.0}, "重伤", "complete_equipment", has_grievous=True),
+        "3916": ItemStaticInfo("3916", "湮灭宝珠", 800, ("SpellDamage",), {"FlatMagicDamageMod": 25.0}, "重伤", "component", has_grievous=True),
+    }
+    store = DataStore(static)
+    store.load_from_dir(DatasetDescriptor("16.24", "normal", "常规", "patches/16.24/normal", "", False), ds_dir)
+
+    allies = [PlayerLiveInfo("me", "拉克丝", "Lux", "ORDER", False, 10, 3, 2, 5, ("6655",))]
+    enemies = [
+        PlayerLiveInfo("e1", "亚托克斯", "Aatrox", "CHAOS", False, 11, 6, 2, 3, ("2517",)),
+        PlayerLiveInfo("e2", "索拉卡", "Soraka", "CHAOS", False, 10, 1, 2, 10, ("6617",)),
+        PlayerLiveInfo("e3", "弗拉基米尔", "Vladimir", "CHAOS", False, 11, 5, 2, 4, ()),
+    ]
+    # Without GW yet: 800G Oblivion Orb (3916) must outrank full Morello (3165)!
+    _, recs = optimize_next_items(store, "99", ("6655",), my_gold=1600.0, selected_augments=[], allies=allies, enemies=enemies, limit=6)
+    ids = [r.item_id for r in recs]
+    assert "3916" in ids
+    assert ids.index("3916") < (ids.index("3165") if "3165" in ids else 99)
+
+    # Once player already holds 3916 (800G): core AP items outrank finishing Morello (3165)!
+    _, recs_owned = optimize_next_items(store, "99", ("6655", "3916"), my_gold=2600.0, selected_augments=[], allies=allies, enemies=enemies, limit=6)
+    assert recs_owned[0].item_id in ("4645", "3089")
