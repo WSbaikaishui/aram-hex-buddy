@@ -205,7 +205,7 @@ def resolve_thinking_level(
         reason = (trigger_reason or "").strip().lower()
         if reason == "augment_picking":
             rank = min(rank, max(min_rank, _THINKING_RANK["minimal"]))
-        elif reason in ("connection_test", "pre_death_warmup", "archetype_switched"):
+        elif reason in ("connection_test", "pre_death_warmup", "archetype_switched", "headliner_switched"):
             rank = min(rank, max(min_rank, _THINKING_RANK["low"]))
         elif reason == "death_enemy_build_changed":
             target = "low" if (fast_death or not is_gemini4) else "medium"
@@ -306,6 +306,7 @@ class AppConfig:
     combo_overlay_enabled: bool = True
     combo_auto_popup_on_picker: bool = False
     allow_screen_recording_overlays: bool = False
+    drawer_show_build_recs: bool = True
     champ_select_goal_mode: str = "climb"  # "climb" | "fun"
     lobby_scout_enabled: bool = True
     recap_template: str = DEFAULT_RECAP_TEMPLATE
@@ -465,6 +466,7 @@ class AppConfig:
             "combo_overlay_enabled",
             "combo_auto_popup_on_picker",
             "allow_screen_recording_overlays",
+            "drawer_show_build_recs",
             "champ_select_goal_mode",
             "lobby_scout_enabled",
             "recap_template",
@@ -480,6 +482,7 @@ class AppConfig:
         cfg.combo_overlay_enabled = bool(cfg.combo_overlay_enabled)
         cfg.combo_auto_popup_on_picker = bool(cfg.combo_auto_popup_on_picker)
         cfg.allow_screen_recording_overlays = bool(cfg.allow_screen_recording_overlays)
+        cfg.drawer_show_build_recs = bool(cfg.drawer_show_build_recs)
         band_mode = str(cfg.data_band_mode or "all").strip().lower()
         cfg.data_band_mode = band_mode if band_mode in DATA_BAND_MODES else "all"
         cfg.client_locale = normalize_client_locale(getattr(cfg, "client_locale", "zh_cn"))

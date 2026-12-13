@@ -40,6 +40,10 @@ _user32.IsIconic.argtypes = [wintypes.HWND]
 _user32.IsIconic.restype = wintypes.BOOL
 _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 _user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_user32.FindWindowW.restype = wintypes.HWND
+_user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_user32.PostMessageW.restype = wintypes.BOOL
 
 _WIN32_HOTKEY_ERROR_DESCS: dict[int, str] = {
     1409: "already registered",
@@ -68,6 +72,8 @@ WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 HWND_TOPMOST = wintypes.HWND(-1)
 WM_HOTKEY = 0x0312
+WM_APP_ACTIVATE_INSTANCE = 0x8000 + 0x57
+IPC_SINK_WINDOW_TITLE = "HexHelper_IPC_Sink_v1"
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
@@ -387,6 +393,17 @@ def restore_foreground_window(hwnd: int | None) -> bool:
         return False
 
 
+def notify_existing_instance(title: str = IPC_SINK_WINDOW_TITLE) -> bool:
+    """Ask an already-running HexHelper instance (hidden in tray) to show its main window."""
+    try:
+        hwnd = _user32.FindWindowW(None, title)
+        if hwnd and _user32.IsWindow(hwnd):
+            return bool(_user32.PostMessageW(hwnd, WM_APP_ACTIVATE_INSTANCE, 0, 0))
+    except Exception as exc:
+        logger.debug("notify_existing_instance failed: %s", exc)
+    return False
+
+
 class _MSG(ctypes.Structure):
     _fields_ = [
         ("hwnd", wintypes.HWND),
@@ -399,15 +416,51 @@ class _MSG(ctypes.Structure):
 
 
 class GlobalHotkeyManager(QAbstractNativeEventFilter):
-    """Read-only native Windows RegisterHotKey dispatcher (zero keyboard hook / zero injection)."""
+    """Read-only native Windows RegisterHotKey dispatcher bound to a hidden HWND (zero hooks / zero injection)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_activate_instance: Callable[[], None] | None = None,
+        enable_ipc_sink: bool = False,
+    ) -> None:
         super().__init__()
         self._callbacks: dict[int, Callable[[], None]] = {}
         self._registered_specs: dict[int, str] = {}
+        self._registered_hwnds: dict[int, int | None] = {}
         self.last_failed_hotkeys: dict[str, int] = {}
         self._next_id = 100
         self._suspended = False
+        self._on_activate_instance = on_activate_instance
+        self._enable_ipc_sink = bool(enable_ipc_sink)
+        self._msg_widget: QWidget | None = None
+        if self._enable_ipc_sink:
+            self._ensure_hwnd()
+
+    def _ensure_hwnd(self) -> int | None:
+        """Create/return a hidden native Win32 HWND so WM_HOTKEY is never dropped in modal loops."""
+        if self._msg_widget is None:
+            try:
+                if QGuiApplication.instance() is None:
+                    return None
+                w = QWidget()
+                w.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+                w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                if self._enable_ipc_sink:
+                    w.setWindowTitle(IPC_SINK_WINDOW_TITLE)
+                else:
+                    w.setWindowTitle("HexHelper_Hotkey_Sink")
+                self._msg_widget = w
+            except Exception as exc:
+                logger.debug("GlobalHotkeyManager hidden HWND creation skipped: %s", exc)
+                return None
+        try:
+            hwnd = int(self._msg_widget.winId())
+            if hwnd > 0 and _user32.IsWindow(hwnd):
+                return hwnd
+        except Exception as exc:
+            logger.debug("GlobalHotkeyManager winId lookup failed: %s", exc)
+        return None
 
     def set_suspended(self, suspended: bool) -> None:
         """Temporarily suspend dispatching while user is recording a new hotkey in the UI."""
@@ -425,11 +478,12 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
         if canonical in self._registered_specs.values():
             return True, ""
         probe_id = 0x7E00
+        hwnd = self._ensure_hwnd()
         ctypes.set_last_error(0)
-        ok = bool(_user32.RegisterHotKey(None, probe_id, mods | MOD_NOREPEAT, vk))
+        ok = bool(_user32.RegisterHotKey(hwnd, probe_id, mods | MOD_NOREPEAT, vk))
         if ok:
             try:
-                _user32.UnregisterHotKey(None, probe_id)
+                _user32.UnregisterHotKey(hwnd, probe_id)
             except Exception:
                 pass
             return True, ""
@@ -449,8 +503,16 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
         mods, vk, canonical = parsed
         hk_id = self._next_id
         self._next_id += 1
+        hwnd = self._ensure_hwnd()
         ctypes.set_last_error(0)
-        ok = _user32.RegisterHotKey(None, hk_id, mods | MOD_NOREPEAT, vk)
+        ok = _user32.RegisterHotKey(hwnd, hk_id, mods | MOD_NOREPEAT, vk)
+        if not ok and hwnd is not None:
+            err_hwnd = int(ctypes.get_last_error() or 0)
+            if err_hwnd in (1400, 1408):
+                # Fallback to thread-level registration if HWND was invalid on this desktop/QPA
+                hwnd = None
+                ctypes.set_last_error(0)
+                ok = _user32.RegisterHotKey(None, hk_id, mods | MOD_NOREPEAT, vk)
         if not ok:
             err = int(ctypes.get_last_error() or 0)
             self.last_failed_hotkeys[canonical] = err
@@ -464,24 +526,40 @@ class GlobalHotkeyManager(QAbstractNativeEventFilter):
         self.last_failed_hotkeys.pop(canonical, None)
         self._callbacks[hk_id] = callback
         self._registered_specs[hk_id] = canonical
+        self._registered_hwnds[hk_id] = hwnd
         return hk_id
 
     def unregister_all(self) -> None:
         for hk_id in list(self._callbacks.keys()):
             try:
-                _user32.UnregisterHotKey(None, hk_id)
+                _user32.UnregisterHotKey(self._registered_hwnds.get(hk_id), hk_id)
             except Exception:
                 pass
         self._callbacks.clear()
         self._registered_specs.clear()
+        self._registered_hwnds.clear()
         self.last_failed_hotkeys.clear()
 
+    def close(self) -> None:
+        self.unregister_all()
+        if self._msg_widget is not None:
+            try:
+                self._msg_widget.close()
+                self._msg_widget.deleteLater()
+            except Exception:
+                pass
+            self._msg_widget = None
+
     def nativeEventFilter(self, event_type, message):  # noqa: N802
-        if self._suspended:
-            return False, 0
         try:
             if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
                 msg = _MSG.from_address(int(message))
+                if msg.message == WM_APP_ACTIVATE_INSTANCE:
+                    if callable(self._on_activate_instance):
+                        self._on_activate_instance()
+                    return True, 0
+                if self._suspended:
+                    return False, 0
                 if msg.message == WM_HOTKEY:
                     cb = self._callbacks.get(int(msg.wParam))
                     if cb is not None:

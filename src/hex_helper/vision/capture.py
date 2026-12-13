@@ -6,6 +6,7 @@ import ctypes
 import logging
 import os
 import sys
+import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _user32 = ctypes.windll.user32
+_DXCAM_LOCK = threading.RLock()
 _E_ACCESSDENIED = -2147024891
 _E_ACCESSDENIED_U32 = 0x80070005
 
@@ -78,6 +80,14 @@ class CaptureResult:
 
 def attach_default_desktop() -> bool:
     """Ensure current thread is attached to WinSta0\\Default when running from isolated subshells."""
+    if threading.current_thread() is threading.main_thread():
+        try:
+            qtw = sys.modules.get("PySide6.QtWidgets")
+            qapp_cls = getattr(qtw, "QApplication", None) if qtw is not None else None
+            if qapp_cls is not None and qapp_cls.instance() is not None:
+                return False
+        except Exception:
+            pass
     try:
         h_desk = _user32.OpenDesktopW("Default", 0, False, 0x10000000)
         if h_desk:
@@ -205,38 +215,39 @@ class ScreenCapturer:
             self._init_backends()
 
     def _try_create_dxcam(self) -> bool:
-        try:
-            if "comtypes" not in sys.modules and not hasattr(sys, "coinit_flags"):
-                # Align comtypes with MTA threads (COINIT_MULTITHREADED=0) to avoid RPC_E_CHANGED_MODE
-                sys.coinit_flags = 0  # type: ignore[attr-defined]
-            import dxcam
-
+        with _DXCAM_LOCK:
             try:
-                cam = dxcam.create(output_color="BGR")
-            except Exception as create_exc:
-                if _is_com_access_denied(create_exc):
-                    logger.debug("dxcam E_ACCESSDENIED during create; attaching default desktop and retrying once")
-                    attach_default_desktop()
-                    cam = dxcam.create(output_color="BGR")
-                else:
-                    raise
+                if "comtypes" not in sys.modules and not hasattr(sys, "coinit_flags"):
+                    # Align comtypes with MTA threads (COINIT_MULTITHREADED=0) to avoid RPC_E_CHANGED_MODE
+                    sys.coinit_flags = 0  # type: ignore[attr-defined]
+                import dxcam
 
-            if cam is not None:
-                self._dx_cam = cam
-                self._backend = "dxcam"
-                self._dx_fail_count = 0
-                return True
-            if not self._dxcam_fallback_warned:
-                self._dxcam_fallback_warned = True
-                logger.warning("dxcam init failed, falling back to mss: dxcam.create returned None")
-        except Exception as exc:
-            if not self._dxcam_fallback_warned:
-                self._dxcam_fallback_warned = True
-                logger.warning("dxcam init failed, falling back to mss: %s", exc)
-            else:
-                logger.debug("dxcam init unavailable: %s", exc)
-        self._dx_cam = None
-        return False
+                try:
+                    cam = dxcam.create(output_color="BGR")
+                except Exception as create_exc:
+                    if _is_com_access_denied(create_exc):
+                        logger.debug("dxcam E_ACCESSDENIED during create; attaching default desktop and retrying once")
+                        attach_default_desktop()
+                        cam = dxcam.create(output_color="BGR")
+                    else:
+                        raise
+
+                if cam is not None:
+                    self._dx_cam = cam
+                    self._backend = "dxcam"
+                    self._dx_fail_count = 0
+                    return True
+                if not self._dxcam_fallback_warned:
+                    self._dxcam_fallback_warned = True
+                    logger.warning("dxcam init failed, falling back to mss: dxcam.create returned None")
+            except Exception as exc:
+                if not self._dxcam_fallback_warned:
+                    self._dxcam_fallback_warned = True
+                    logger.warning("dxcam init failed, falling back to mss: %s", exc)
+                else:
+                    logger.debug("dxcam init unavailable: %s", exc)
+            self._dx_cam = None
+            return False
 
     def _init_backends(self) -> None:
         if self._initialized:
@@ -333,7 +344,8 @@ class ScreenCapturer:
                 used = "mss"
             else:
                 try:
-                    frame = self._dx_cam.grab(region=region)
+                    with _DXCAM_LOCK:
+                        frame = self._dx_cam.grab(region=region) if self._dx_cam is not None else None
                     if frame is not None:
                         self._store_dx_cache(frame, region)
                         used = "dxcam"
@@ -352,14 +364,7 @@ class ScreenCapturer:
                                 self._store_dx_cache(frame, region)
                 except Exception as exc:
                     logger.debug("dxcam grab failed transiently, single-frame mss fallback: %s", exc)
-                    try:
-                        release_fn = getattr(self._dx_cam, "release", None)
-                        if callable(release_fn):
-                            release_fn()
-                        del self._dx_cam
-                    except Exception:
-                        pass
-                    self._dx_cam = None
+                    self._release_dxcam_locked()
                     self._dx_fail_count += 1
                     self._dx_retry_after_mono = time.monotonic() + min(30.0, 2.5 * self._dx_fail_count)
                     sticky = self._dx_fail_count >= self._DXCAM_MAX_INIT_FAILS
@@ -398,19 +403,39 @@ class ScreenCapturer:
         raw = self._mss.grab(mon)
         arr = np.asarray(raw, dtype=np.uint8)
         if arr.ndim == 3 and arr.shape[2] == 4:
-            return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
-        return arr
+            out = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+            del arr, raw
+            return out
+        out = arr.copy()
+        del arr, raw
+        return out
+
+    def clear_cache(self) -> None:
+        """Release cached full/region frame ndarrays (saves ~50MB at 4K between matches)."""
+        self._last_dx_frame = None
+        self._last_dx_region = None
+        self._last_dx_full = None
+        self._last_dx_full_bbox = None
+
+    def _release_dxcam_locked(self) -> None:
+        with _DXCAM_LOCK:
+            cam = self._dx_cam
+            self._dx_cam = None
+            if cam is not None:
+                try:
+                    release_fn = getattr(cam, "release", None)
+                    if callable(release_fn):
+                        release_fn()
+                except Exception:
+                    pass
+                try:
+                    del cam
+                except Exception:
+                    pass
 
     def close(self) -> None:
-        if self._dx_cam is not None:
-            try:
-                release_fn = getattr(self._dx_cam, "release", None)
-                if callable(release_fn):
-                    release_fn()
-                del self._dx_cam
-            except Exception:
-                pass
-            self._dx_cam = None
+        self.clear_cache()
+        self._release_dxcam_locked()
         if self._mss is not None:
             try:
                 self._mss.close()

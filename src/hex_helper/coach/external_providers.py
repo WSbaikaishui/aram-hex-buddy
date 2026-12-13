@@ -22,10 +22,13 @@ logger = logging.getLogger(__name__)
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 OPENAI_PRESET_MODELS: tuple[str, ...] = (
     "deepseek-chat",
+    "gemini-2.5-flash",
+    "google/gemini-2.5-flash",
+    "qwen-flash",
+    "glm-4-flash",
     "gpt-4.1-mini",
     "gpt-4o-mini",
     "qwen-plus",
-    "google/gemini-2.5-flash",
 )
 AGY_PRESET_MODELS: tuple[str, ...] = (
     "",
@@ -301,6 +304,7 @@ def resolve_agy_cli_executable(configured_path: str = "") -> str:
         if local_app:
             fallback_paths.extend(
                 [
+                    local_app / "agy" / "bin" / "agy.exe",
                     local_app / "Programs" / "antigravity" / "agy.exe",
                     local_app / "antigravity" / "agy.exe",
                     local_app / "Antigravity" / "agy.exe",

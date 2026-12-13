@@ -38,6 +38,11 @@ from hex_helper.edition import is_commercial_edition
 from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
 from hex_helper.scoring.build_synergy import item_is_owned, normalize_item_id
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items
+from hex_helper.scoring.headliner_mode import (
+    get_headliner_mode,
+    list_headliner_modes,
+    normalize_headliner_id,
+)
 from hex_helper.scoring.stat_anvil import advise_stat_anvil
 from hex_helper.scoring.matchup_optimizer import (
     ELIXIR_IDS,
@@ -268,6 +273,8 @@ class EdgeBuildDrawer(QWidget):
     _QWIDGETSIZE_MAX = 16777215
     BRIEF_AUTO_COLLAPSE_MS = 20_000
     BRIEF_KEEPALIVE_S = 90.0
+    COACH_PEEK_AUTO_COLLAPSE_MS = 12_000
+    AUTO_COLLAPSE_DEFER_MS = 3_000
     QUICK_CONFIRM_HIGH_CONF_MS = 15_000
     QUICK_CONFIRM_LOW_CONF_MS = 35_000
     PLAN_B_RESCAN_COOLDOWN_MS = 1_500
@@ -283,6 +290,7 @@ class EdgeBuildDrawer(QWidget):
         on_switch_dataset: Callable[[str, str, str], None] | None = None,
         on_manual_hero: Callable[[str], None] | None = None,
         on_select_archetype: Callable[[str], None] | None = None,
+        on_select_headliner: Callable[[str], None] | None = None,
         on_pos_changed: Callable[[list[int]], None] | None = None,
         on_size_changed: Callable[[list[int] | None], None] | None = None,
         on_scale_changed: Callable[[float | None], None] | None = None,
@@ -299,7 +307,9 @@ class EdgeBuildDrawer(QWidget):
         on_manual_remove_item: Callable[[str], None] | None = None,
         on_plan_b_rescan: Callable[[], None] | None = None,
         on_toggle_screen_recording: Callable[[bool], None] | None = None,
+        on_toggle_build_recs: Callable[[bool], None] | None = None,
         on_request_restore_game_focus: Callable[[], None] | None = None,
+        show_build_recs: bool = True,
         initial_tier: str = "a",
         initial_pos: list[int] | None = None,
         initial_size: list[int] | None = None,
@@ -317,6 +327,7 @@ class EdgeBuildDrawer(QWidget):
         self._on_switch_dataset = on_switch_dataset
         self._on_manual_hero = on_manual_hero
         self._on_select_archetype = on_select_archetype
+        self._on_select_headliner = on_select_headliner
         self._on_pos_changed = on_pos_changed
         self._on_size_changed = on_size_changed
         self._on_scale_changed = on_scale_changed
@@ -333,8 +344,10 @@ class EdgeBuildDrawer(QWidget):
         self._on_manual_remove_item = on_manual_remove_item
         self._on_plan_b_rescan = on_plan_b_rescan
         self._on_toggle_screen_recording = on_toggle_screen_recording
+        self._on_toggle_build_recs = on_toggle_build_recs
         self._on_request_restore_game_focus = on_request_restore_game_focus
         self._allow_screen_recording: bool = False
+        self._show_build_recs: bool = bool(show_build_recs)
         self._recent_unrecorded_augments: list[str] = []
         self._all_augment_entries: list[tuple[str, str, str, str]] = []
         self._transmute_candidates: list[tuple[str, str, str, str]] = []
@@ -355,6 +368,8 @@ class EdgeBuildDrawer(QWidget):
         _init_tier = (initial_tier or "a").strip().lower()
         self._coach_tier = _init_tier if _init_tier in ("a", "b", "auto") else "a"
         self._match_mode_badge_text: str = ""
+        self._headliner_mode: str = "normal"
+        self._headliner_is_manual: bool = False
         self._ai_cutoff = False
         self._cutoff_code = ""
         self._cutoff_policy = "ai_only"
@@ -421,6 +436,11 @@ class EdgeBuildDrawer(QWidget):
         self._brief_auto_collapse_timer.setSingleShot(True)
         self._brief_auto_collapse_timer.setInterval(self.BRIEF_AUTO_COLLAPSE_MS)
         self._brief_auto_collapse_timer.timeout.connect(self._on_brief_auto_collapse_timeout)
+        self._coach_peek_active: bool = False
+        self._coach_auto_collapse_timer = QTimer(self)
+        self._coach_auto_collapse_timer.setSingleShot(True)
+        self._coach_auto_collapse_timer.setInterval(self.COACH_PEEK_AUTO_COLLAPSE_MS)
+        self._coach_auto_collapse_timer.timeout.connect(self._on_coach_auto_collapse_timeout)
         self._quick_confirm_confidence: float = 1.0
         self._quick_confirm_case_a_active: bool = False
         self._quick_confirm_timer = QTimer(self)
@@ -651,6 +671,44 @@ class EdgeBuildDrawer(QWidget):
         )
         self.band_fallback_lbl.hide()
         body_lay.addWidget(self.band_fallback_lbl)
+
+        # 1.15. COMPACT HEADLINER / IN-GAME MODE SELECTOR BAR (1-click switch for K/DA, True Damage, Command Line, etc.)
+        self.headliner_bar = QFrame()
+        self.headliner_bar.setObjectName("HeadlinerModeBar")
+        self.headliner_bar.setStyleSheet(
+            "QFrame#HeadlinerModeBar { background-color: rgba(7, 20, 34, 224); "
+            "border: 1px solid rgba(120, 90, 40, 155); border-radius: 2px; }"
+        )
+        hl_lay = QHBoxLayout(self.headliner_bar)
+        hl_lay.setContentsMargins(6, 4, 6, 4)
+        hl_lay.setSpacing(6)
+        self.headliner_btn = QPushButton("♪ 模式：常规 ▾")
+        self.headliner_btn.setFixedHeight(21)
+        self.headliner_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.headliner_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.headliner_btn.setToolTip("点击切换本局海克斯大乱斗头牌/乐队模式（实时联动出装、铁砧与 AI 参谋）")
+        self.headliner_btn.setStyleSheet(
+            "QPushButton { padding: 1px 7px; font-size: 10px; font-weight: bold; "
+            "color: #F0E6D2; background-color: rgba(18, 36, 56, 235); "
+            "border: 1px solid #785A28; border-radius: 2px; }"
+            "QPushButton:hover { border-color: #0AC8B9; color: #FFFFFF; background-color: rgba(10, 62, 76, 235); }"
+        )
+        self.headliner_btn.clicked.connect(self._open_headliner_menu)
+        self.headliner_tip_lbl = QLabel("点选本局模式")
+        self.headliner_tip_lbl.setWordWrap(True)
+        self.headliner_tip_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.headliner_tip_lbl.setStyleSheet(
+            "border: none; background: transparent; color: #7E7A70; font-size: 9px;"
+        )
+        self.build_recs_toggle_btn = QPushButton("出装:开")
+        self.build_recs_toggle_btn.setFixedHeight(21)
+        self.build_recs_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.build_recs_toggle_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.build_recs_toggle_btn.clicked.connect(self._toggle_build_recs_clicked)
+        hl_lay.addWidget(self.headliner_btn, 0, Qt.AlignmentFlag.AlignTop)
+        hl_lay.addWidget(self.headliner_tip_lbl, 1)
+        hl_lay.addWidget(self.build_recs_toggle_btn, 0, Qt.AlignmentFlag.AlignTop)
+        body_lay.addWidget(self.headliner_bar)
 
         # 1.25. ZERO-NEW-WINDOW COLLAPSIBLE 10-PLAYER LOBBY RADAR CARD (auto-collapses into top_threat_lbl at 90s)
         self.radar_card = QFrame()
@@ -1043,6 +1101,7 @@ class EdgeBuildDrawer(QWidget):
         dest_lay.addWidget(self.destiny_body_lbl, 1)
         self.destiny_card.hide()
         body_lay.addWidget(self.destiny_card)
+        self._apply_build_recs_visibility()
 
         # 5. ULTRA-CONCISE 1-2 LINE COACH / TACTICAL BAR (with 60fps Shimmer Bar while thinking + Pulse on arrival!)
         self.coach_card = HextechPulseFrame()
@@ -1904,6 +1963,79 @@ class EdgeBuildDrawer(QWidget):
         if clean:
             self.mode_badge_lbl.setToolTip(f"已自动切换至「{clean}」大数据胜率表，对局结束后自动恢复")
 
+    def set_headliner_mode(self, mode_id: str, *, is_manual: bool = False) -> None:
+        """Update the compact Headliner / in-game mode selector button and tactical summary."""
+        norm = normalize_headliner_id(mode_id)
+        spec = get_headliner_mode(norm)
+        self._headliner_mode = norm
+        self._headliner_is_manual = bool(is_manual and norm != "normal")
+        if norm == "normal":
+            self.headliner_btn.setText("♪ 模式：常规 ▾")
+            self.headliner_btn.setStyleSheet(
+                "QPushButton { padding: 1px 7px; font-size: 10px; font-weight: bold; "
+                "color: #F0E6D2; background-color: rgba(18, 36, 56, 235); "
+                "border: 1px solid #785A28; border-radius: 2px; }"
+                "QPushButton:hover { border-color: #0AC8B9; color: #FFFFFF; background-color: rgba(10, 62, 76, 235); }"
+            )
+            self.headliner_bar.setStyleSheet(
+                "QFrame#HeadlinerModeBar { background-color: rgba(7, 20, 34, 224); "
+                "border: 1px solid rgba(120, 90, 40, 155); border-radius: 2px; }"
+            )
+            self.headliner_tip_lbl.setText("点选本局模式")
+            self.headliner_tip_lbl.setStyleSheet(
+                "border: none; background: transparent; color: #7E7A70; font-size: 9px;"
+            )
+            self.headliner_bar.setToolTip("点左侧切本局模式")
+        else:
+            prefix = "◆ " if self._headliner_is_manual else "♪ "
+            self.headliner_btn.setText(f"{prefix}{spec.short_name} ▾")
+            accent = spec.accent_color or "#0AC8B9"
+            self.headliner_btn.setStyleSheet(
+                f"QPushButton {{ padding: 1px 7px; font-size: 10px; font-weight: bold; "
+                f"color: {accent}; background-color: rgba(12, 30, 48, 240); "
+                f"border: 1px solid {accent}; border-radius: 2px; }}"
+                f"QPushButton:hover {{ color: #FFFFFF; background-color: rgba(16, 48, 66, 245); }}"
+            )
+            self.headliner_bar.setStyleSheet(
+                f"QFrame#HeadlinerModeBar {{ background-color: rgba(9, 26, 42, 236); "
+                f"border: 1px solid rgba(120, 90, 40, 180); border-left: 3px solid {accent}; border-radius: 2px; }}"
+            )
+            self.headliner_tip_lbl.setText(spec.tactical_tip or spec.rule)
+            self.headliner_tip_lbl.setStyleSheet(
+                "border: none; background: transparent; color: #E2E8F0; font-size: 9px; font-weight: bold;"
+            )
+            self.headliner_bar.setToolTip(f"当前模式：{spec.name}\n规则：{spec.rule}\n要点：{spec.tactical_tip}")
+
+    def _open_headliner_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #091428; color: #F0E6D2; border: 1px solid #C89B3C; padding: 3px; font-size: 11px; }"
+            "QMenu::item { padding: 4px 10px; border-radius: 2px; }"
+            "QMenu::item:selected { background-color: rgba(10, 200, 185, 70); color: #FFFFFF; }"
+            "QMenu::separator { height: 1px; background: rgba(200, 170, 110, 60); margin: 3px 6px; }"
+        )
+        cur = self._headliner_mode
+        modes = list_headliner_modes()
+        for idx, spec in enumerate(modes):
+            if idx == 2:
+                menu.addSeparator()
+            mark = "✓ " if spec.mode_id == cur else "   "
+            act = QAction(f"{mark}{spec.name} · {spec.rule}", menu)
+            act.setToolTip(spec.rule)
+            act.triggered.connect(lambda _checked=False, mid=spec.mode_id: self._handle_headliner_select(mid))
+            menu.addAction(act)
+        pos = self.headliner_btn.mapToGlobal(QPoint(0, self.headliner_btn.height() + 2))
+        menu.exec(pos)
+        if self._on_request_restore_game_focus:
+            self._on_request_restore_game_focus()
+
+    def _handle_headliner_select(self, mode_id: str) -> None:
+        norm = normalize_headliner_id(mode_id)
+        self.set_headliner_mode(norm, is_manual=(norm != "normal"))
+        self._emit_subcard_action("headliner_mode", "select", {"mode_id": norm})
+        if self._on_select_headliner:
+            self._on_select_headliner(norm)
+
     def set_data_band_status(
         self,
         band_mode: str,
@@ -2108,14 +2240,23 @@ class EdgeBuildDrawer(QWidget):
             self._on_subcard_action(card, action, payload)
 
     def _user_expand(self) -> None:
+        self._coach_peek_active = False
+        if self._coach_auto_collapse_timer.isActive():
+            self._coach_auto_collapse_timer.stop()
         self.set_expanded(True)
         self._emit_subcard_action("drawer_panel", "expand", {"expanded": True})
 
     def _user_collapse(self) -> None:
+        self._coach_peek_active = False
+        if self._coach_auto_collapse_timer.isActive():
+            self._coach_auto_collapse_timer.stop()
         self.set_expanded(False)
         self._emit_subcard_action("drawer_panel", "collapse", {"expanded": False})
 
     def _user_toggle_expanded(self) -> None:
+        self._coach_peek_active = False
+        if self._coach_auto_collapse_timer.isActive():
+            self._coach_auto_collapse_timer.stop()
         target = not self._expanded
         self.set_expanded(target)
         self._emit_subcard_action("drawer_panel", "expand" if target else "collapse", {"expanded": target})
@@ -2378,6 +2519,8 @@ class EdgeBuildDrawer(QWidget):
             self._tier_nudge_timer.stop()
         if self._brief_auto_collapse_timer.isActive():
             self._brief_auto_collapse_timer.stop()
+        if self._coach_auto_collapse_timer.isActive():
+            self._coach_auto_collapse_timer.stop()
         if self._quick_confirm_timer.isActive():
             self._quick_confirm_timer.stop()
         if self._rescan_cooldown_timer.isActive():
@@ -2402,6 +2545,57 @@ class EdgeBuildDrawer(QWidget):
         self.set_screen_recording_allowed(bool(checked))
         if self._on_toggle_screen_recording is not None:
             self._on_toggle_screen_recording(bool(checked))
+
+    def _apply_build_recs_visibility(self) -> None:
+        show_recs = bool(self._show_build_recs) and not self._is_full_locked
+        self.next_buy_card.setVisible(show_recs)
+        self.roadmap_card.setVisible(show_recs)
+        self.destiny_card.setVisible(show_recs and self._destiny_has_content)
+        if not show_recs:
+            self.archetype_bar_wrap.hide()
+            self.anvil_hint_lbl.hide()
+            self.next_aug_goal_lbl.hide()
+        btn = getattr(self, "build_recs_toggle_btn", None)
+        if btn is not None:
+            if self._show_build_recs:
+                btn.setText("出装:开")
+                btn.setToolTip("点击隐藏右侧装备推荐（保留海克斯/模式/AI 参谋）")
+                btn.setStyleSheet(
+                    "QPushButton { padding: 1px 6px; font-size: 9px; font-weight: bold; "
+                    "color: #A5F3FC; background-color: rgba(10, 56, 70, 215); "
+                    "border: 1px solid #0AC8B9; border-radius: 2px; }"
+                    "QPushButton:hover { color: #FFFFFF; background-color: rgba(10, 82, 98, 235); }"
+                )
+            else:
+                btn.setText("出装:关")
+                btn.setToolTip("装备推荐已隐藏，点击重新显示")
+                btn.setStyleSheet(
+                    "QPushButton { padding: 1px 6px; font-size: 9px; font-weight: bold; "
+                    "color: #A09B8C; background-color: rgba(16, 26, 40, 210); "
+                    "border: 1px solid #463714; border-radius: 2px; }"
+                    "QPushButton:hover { border-color: #C8AA6E; color: #F0E6D2; }"
+                )
+
+    def set_show_build_recs(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        changed = flag != self._show_build_recs
+        self._show_build_recs = flag
+        self._apply_build_recs_visibility()
+        self._render_decision_cards()
+        if changed and self.isVisible():
+            self._reposition_right_edge()
+            if self._expanded:
+                self._schedule_post_layout_height_sync()
+
+    def _toggle_build_recs_clicked(self) -> None:
+        self._handle_toggle_build_recs(not self._show_build_recs)
+
+    def _handle_toggle_build_recs(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self.set_show_build_recs(flag)
+        self._emit_subcard_action("build_recs_toggle", "toggle", {"enabled": flag})
+        if self._on_toggle_build_recs is not None:
+            self._on_toggle_build_recs(flag)
 
     def set_recent_unrecorded_augments(self, aug_ids: list[str] | tuple[str, ...]) -> None:
         cleaned: list[str] = []
@@ -2715,6 +2909,10 @@ class EdgeBuildDrawer(QWidget):
             a_reset_size.triggered.connect(self.reset_default_size)
             a_reset = QAction("复位到屏幕右侧", menu)
             a_reset.triggered.connect(self.reset_to_right_edge)
+            a_build_recs = QAction("显示装备推荐", menu)
+            a_build_recs.setCheckable(True)
+            a_build_recs.setChecked(self._show_build_recs)
+            a_build_recs.triggered.connect(self._handle_toggle_build_recs)
             a_rec = QAction("录屏/截屏中显示悬浮窗", menu)
             a_rec.setCheckable(True)
             a_rec.setChecked(self._allow_screen_recording)
@@ -2725,6 +2923,7 @@ class EdgeBuildDrawer(QWidget):
             menu.addAction(a_reset_size)
             menu.addAction(a_reset)
             menu.addSeparator()
+            menu.addAction(a_build_recs)
             menu.addAction(a_rec)
             menu.addSeparator()
             menu.addAction(a_hide)
@@ -3416,12 +3615,10 @@ class EdgeBuildDrawer(QWidget):
         else:
             self._render_opening_brief()
         self._sync_lobby_radar()
-        self.next_buy_card.setVisible(not full_locked)
-        self.roadmap_card.setVisible(not full_locked)
         self.aug_frame.setVisible(not full_locked)
         if full_locked:
             self.tools_row.hide()
-        self.destiny_card.setVisible(self._destiny_has_content and not full_locked)
+        self._apply_build_recs_visibility()
         self._render_decision_cards()
 
         if self._expanded and self.isVisible():
@@ -3458,6 +3655,8 @@ class EdgeBuildDrawer(QWidget):
         if message:
             self.coach_content_lbl.setText(_clip_text(message, 46))
             self.coach_content_lbl.setToolTip(message)
+        if self._coach_peek_active and self._expanded:
+            self.schedule_coach_auto_collapse(min(self.COACH_PEEK_AUTO_COLLAPSE_MS, 8_000))
 
     def set_coach_online(self, online: bool, label: str = "", ready_hint: str = "") -> None:
         self._coach_online = online
@@ -3637,14 +3836,49 @@ class EdgeBuildDrawer(QWidget):
     def _on_brief_auto_collapse_timeout(self) -> None:
         if not self._expanded:
             return
-        if self._is_player_dead or self.underMouse() or self._picker_active:
+        if self._is_player_dead or self._picker_active:
             return
+        if self.underMouse():
+            self._brief_auto_collapse_timer.start(self.AUTO_COLLAPSE_DEFER_MS)
+            return
+        self.set_expanded(False)
+
+    def peek_for_coach(self, auto_collapse_ms: int | None = None) -> None:
+        """Expand the drawer for manual F6 / mode-switch AI check and mark it for auto-collapse after advice."""
+        if self._is_full_locked or self._picker_active:
+            return
+        self._coach_peek_active = True
+        if self._coach_auto_collapse_timer.isActive():
+            self._coach_auto_collapse_timer.stop()
+        if not self._expanded:
+            self.set_expanded(True)
+        if auto_collapse_ms is not None and auto_collapse_ms > 0:
+            self._coach_auto_collapse_timer.start(int(auto_collapse_ms))
+
+    def schedule_coach_auto_collapse(self, delay_ms: int | None = None) -> None:
+        """Schedule auto-collapse after F6 coach advice is shown (re-arms if mouse is hovering)."""
+        if not self._expanded or self._is_full_locked:
+            self._coach_peek_active = False
+            return
+        ms = self.COACH_PEEK_AUTO_COLLAPSE_MS if delay_ms is None else max(1000, int(delay_ms))
+        self._coach_auto_collapse_timer.start(ms)
+
+    def _on_coach_auto_collapse_timeout(self) -> None:
+        if not self._expanded:
+            self._coach_peek_active = False
+            return
+        if self._coach_pending or self._is_player_dead or self._picker_active or self.underMouse():
+            self._coach_auto_collapse_timer.start(self.AUTO_COLLAPSE_DEFER_MS)
+            return
+        self._coach_peek_active = False
         self.set_expanded(False)
 
     def dismiss_opening_brief(self) -> None:
         """Hide the opening 10-player brief card for the remainder of the current match."""
         if self._brief_auto_collapse_timer.isActive():
             self._brief_auto_collapse_timer.stop()
+        if self._coach_auto_collapse_timer.isActive():
+            self._coach_auto_collapse_timer.stop()
         self._brief_restore_timer_pending = False
         self._opening_brief_dismissed = True
         self.opening_brief_card.hide()
@@ -3656,6 +3890,8 @@ class EdgeBuildDrawer(QWidget):
         """Clear opening brief dismissal and content on new match start or match end."""
         if self._brief_auto_collapse_timer.isActive():
             self._brief_auto_collapse_timer.stop()
+        if self._coach_auto_collapse_timer.isActive():
+            self._coach_auto_collapse_timer.stop()
         self._opening_brief_dismissed = False
         self._opening_brief_seal_dismissed = False
         self._opening_brief_compacted = False
@@ -3979,6 +4215,7 @@ class EdgeBuildDrawer(QWidget):
         advice: CoachAdvicePayload | None,
         *,
         allow_auto_expand: bool = True,
+        auto_collapse_after: bool = False,
     ) -> None:
         self._coach_advice = advice
         self._coach_pending = False
@@ -4040,6 +4277,8 @@ class EdgeBuildDrawer(QWidget):
         elif self._expanded and self.isVisible():
             self._reposition_right_edge()
             self._schedule_post_layout_height_sync()
+        if (auto_collapse_after or self._coach_peek_active) and self._expanded and not (incoming_brief and shown_brief):
+            self.schedule_coach_auto_collapse()
 
     def get_exclude_rect(self) -> tuple[int, int, int, int] | None:
         """Return physical screen bounding box of this drawer when visible so OCR never reads self UI."""
@@ -4589,6 +4828,7 @@ class EdgeBuildDrawer(QWidget):
         my_level: int = 0,
         my_stats: dict[str, float] | None = None,
         active_profile: str = "",
+        headliner_mode: str | None = None,
     ) -> None:
         prev_selected = list(self._selected_augments)
         self._store_ref = store
@@ -4599,6 +4839,8 @@ class EdgeBuildDrawer(QWidget):
         self._my_level = int(my_level or 0)
         self._my_stats = dict(my_stats) if isinstance(my_stats, dict) else {}
         self._active_profile = str(active_profile or "")
+        if headliner_mode is not None:
+            self.set_headliner_mode(headliner_mode, is_manual=self._headliner_is_manual)
         self._threat = threat
         self._dynamic_recs = list(dynamic_recs)
         self._next_plan = next_plan
@@ -4612,7 +4854,8 @@ class EdgeBuildDrawer(QWidget):
             self.hero_lbl.setText("未锁定英雄")
             self.pill_hero_lbl.setText("海")
         self.gold_lbl.setText(f"{int(my_gold)}G" if my_gold > 0 else "")
-        aug_cap = max(4, len(selected_augments))
+        aug_base_cap = 5 if self._headliner_mode == "kda" else 4
+        aug_cap = max(aug_base_cap, len(selected_augments))
         self.pill_prog_lbl.setText(f"{len(selected_augments)}/{aug_cap}")
         self.aug_hdr_lbl.setText(f"◈ 海克斯 ({len(selected_augments)}/{aug_cap})")
 
@@ -4645,7 +4888,7 @@ class EdgeBuildDrawer(QWidget):
                 ]
                 self.destiny_body_lbl.setText("  |  ".join(d_lines))
                 self._destiny_has_content = True
-                self.destiny_card.setVisible(not self._is_full_locked)
+                self.destiny_card.setVisible(bool(self._show_build_recs) and not self._is_full_locked)
             else:
                 self._destiny_has_content = False
                 self.destiny_card.hide()
@@ -4674,6 +4917,7 @@ class EdgeBuildDrawer(QWidget):
 
     def _render_decision_cards(self) -> None:
         if self._is_full_locked:
+            self.headliner_bar.hide()
             self.radar_card.hide()
             self.opening_brief_card.hide()
             self.next_aug_goal_lbl.hide()
@@ -4698,6 +4942,18 @@ class EdgeBuildDrawer(QWidget):
                 self.pill_item_ring.setToolTip("当前策略要求登录或补充算力后解锁全部功能")
             return
 
+        if self.headliner_bar.isHidden():
+            self.headliner_bar.show()
+        if not self._show_build_recs:
+            self._apply_build_recs_visibility()
+            self.pill_item_ring.set_state(load_app_pixmap(28), progress=0.0, ready=False, fallback_text="海")
+            p_qss = "border: none; background: transparent; color: #A09B8C; font-size: 9px;"
+            if self.pill_gold_lbl.text() != "海克斯":
+                self.pill_gold_lbl.setText("海克斯")
+            if self.pill_gold_lbl.styleSheet() != p_qss:
+                self.pill_gold_lbl.setStyleSheet(p_qss)
+            self.pill_item_ring.setToolTip("装备推荐已隐藏（展开点「出装:关」或右键可重开）")
+            return
         store = self._store_ref
         adv = self._coach_advice
         plan = self._next_plan
@@ -5158,6 +5414,7 @@ class EdgeBuildDrawer(QWidget):
                 my_stats=self._my_stats,
                 active_profile=self._active_profile,
                 is_full_build=is_full_build,
+                headliner_mode=self._headliner_mode,
             )
             if anvil.should_highlight and anvil.primary:
                 self.anvil_hint_lbl.setText(anvil.compact_banner())

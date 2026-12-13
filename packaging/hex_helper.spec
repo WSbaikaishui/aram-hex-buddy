@@ -74,6 +74,7 @@ hiddenimports = [
     "hex_helper.ui.recap_templates_new",
     "hex_helper.ui.recap_dialog",
     "hex_helper.scoring.stat_anvil",
+    "hex_helper.scoring.headliner_mode",
     "hex_helper.coach.external_providers",
 ]
 

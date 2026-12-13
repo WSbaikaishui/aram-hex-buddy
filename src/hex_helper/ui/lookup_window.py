@@ -790,6 +790,7 @@ class LookupWindow(QWidget):
             "smart_picker_ai_gate": bool(self._cfg.smart_picker_ai_gate),
             "telemetry_enabled": bool(self._cfg.telemetry_enabled),
             "allow_screen_recording_overlays": bool(getattr(self._cfg, "allow_screen_recording_overlays", False)),
+            "drawer_show_build_recs": bool(getattr(self._cfg, "drawer_show_build_recs", True)),
             "data_band_mode": str(getattr(self._cfg, "data_band_mode", "all") or "all"),
             "client_locale": normalize_client_locale(getattr(self._cfg, "client_locale", "zh_cn")),
             "coach_mode": str(self._cfg.coach_mode or ""),
@@ -2575,6 +2576,11 @@ class LookupWindow(QWidget):
             "默认关闭以防止自身浮窗遮挡海克斯识别；开启后 OBS/录屏可采集悬浮窗（也可在浮窗右键菜单随时切换）"
         )
         self.screen_recording_chk.setChecked(bool(getattr(self._cfg, "allow_screen_recording_overlays", False)))
+        self.drawer_build_recs_chk = QCheckBox("右侧边栏显示装备推荐")
+        self.drawer_build_recs_chk.setToolTip(
+            "关闭后右侧悬浮栏仅保留海克斯/头牌模式/AI 参谋，不再显示出装推荐卡片（也可在右侧边栏内一键开关）"
+        )
+        self.drawer_build_recs_chk.setChecked(bool(getattr(self._cfg, "drawer_show_build_recs", True)))
 
         chk_grid.addWidget(self.peek_chk, 0, 0)
         chk_grid.addWidget(self.combo_overlay_chk, 0, 1)
@@ -2600,6 +2606,7 @@ class LookupWindow(QWidget):
         tel_row.addStretch(1)
         chk_grid.addLayout(tel_row, 3, 0)
         chk_grid.addWidget(self.screen_recording_chk, 4, 0)
+        chk_grid.addWidget(self.drawer_build_recs_chk, 4, 1)
 
         # P0-3: Compact Data Band Mode Selector in unused chk_grid cell (3, 1) to preserve 940x610 vertical budget
         band_row = QHBoxLayout()
@@ -2922,6 +2929,7 @@ class LookupWindow(QWidget):
         self._cfg.smart_picker_ai_gate = self.smart_picker_gate_chk.isChecked()
         self._cfg.telemetry_enabled = self.telemetry_chk.isChecked()
         self._cfg.allow_screen_recording_overlays = self.screen_recording_chk.isChecked()
+        self._cfg.drawer_show_build_recs = self.drawer_build_recs_chk.isChecked()
         if hasattr(self, "data_band_combo") and self.data_band_combo is not None:
             band_val = str(self.data_band_combo.currentData() or "all").strip().lower()
             self._cfg.data_band_mode = band_val if band_val in DATA_BAND_MODES else "all"
@@ -3588,6 +3596,18 @@ class LookupWindow(QWidget):
         flag = bool(allowed)
         self._cfg.allow_screen_recording_overlays = flag
         chk = getattr(self, "screen_recording_chk", None)
+        if chk is not None:
+            was_blocked = chk.blockSignals(True)
+            try:
+                chk.setChecked(flag)
+            finally:
+                chk.blockSignals(was_blocked)
+
+    def sync_drawer_build_recs_checkbox(self, enabled: bool) -> None:
+        """Synchronize the drawer build-recommendations checkbox with right-sidebar toggles."""
+        flag = bool(enabled)
+        self._cfg.drawer_show_build_recs = flag
+        chk = getattr(self, "drawer_build_recs_chk", None)
         if chk is not None:
             was_blocked = chk.blockSignals(True)
             try:

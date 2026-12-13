@@ -475,3 +475,413 @@ def test_multi_provider_config_routing_and_coach_client_dispatch(
     assert "珠光护手" in adv_agy.augment_pick_advice
     assert st_agy.model == "gemini-3-flash"
     assert st_agy.thought_tokens == 120
+
+
+def test_headliner_catalog_aliases_and_hooks() -> None:
+    from hex_helper.scoring.headliner_mode import (
+        apply_headliner_to_threat,
+        export_headliner_coach_context,
+        format_headliner_picker_hint,
+        get_headliner_mode,
+        list_headliner_modes,
+        normalize_headliner_id,
+    )
+    from hex_helper.scoring.tier import AugmentScore, rank_picker_cards
+
+    modes = list_headliner_modes()
+    mode_ids = {m.mode_id for m in modes}
+    for expected in (
+        "normal",
+        "first_prismatic",
+        "true_damage",
+        "kda",
+        "command_line",
+        "maestro",
+        "heartsteel",
+        "pentakill",
+        "arcade",
+        "debonair",
+        "la_ilusion",
+        "disco",
+        "bees",
+        "cafe_cuties",
+    ):
+        assert expected in mode_ids
+
+    assert normalize_headliner_id("K/DA") == "kda"
+    assert normalize_headliner_id("真实伤害") == "true_damage"
+    assert normalize_headliner_id("命令行") == "command_line"
+    assert normalize_headliner_id("4选1") == "maestro"
+    assert normalize_headliner_id("彼岸灵花") == "la_ilusion"
+    assert normalize_headliner_id("unknown-xyz") == "normal"
+
+    assert export_headliner_coach_context("normal") == {}
+    td_ctx = export_headliner_coach_context("true_damage")
+    assert td_ctx["id"] == "true_damage"
+    assert "铁砧" in td_ctx["rule"]
+    assert td_ctx["focus"]
+
+    # 1. Threat profile adjustment: La Ilusión boosts enemy shields; Cafe Cuties boosts enemy healing
+    base_threat = _make_threat(enemy_shield_score=1.0, enemy_heal_score=1.0)
+    ilusion_threat = apply_headliner_to_threat(base_threat, "la_ilusion")
+    assert base_threat.enemy_shield_score == 1.0  # immutable
+    assert ilusion_threat.enemy_shield_score >= 2.4
+    assert any("护盾" in t for t in ilusion_threat.summary_tags)
+
+    cafe_threat = apply_headliner_to_threat(base_threat, "cafe_cuties")
+    assert cafe_threat.enemy_heal_score >= 2.3
+    assert any("回复" in t for t in cafe_threat.summary_tags)
+
+    # 2. Stat Anvil early highlight in True Damage (even at lvl 5, 0 complete items, no anvil augment)
+    td_anvil = advise_stat_anvil(
+        None,
+        "51",
+        selected_augments=[],
+        my_items=(),
+        threat=base_threat,
+        active_profile="AD",
+        my_level=5,
+        my_gold=300,
+        headliner_mode="true_damage",
+    )
+    assert td_anvil.should_highlight is True
+    assert "真实伤害" in td_anvil.highlight_reason
+
+    # Debonair lowers level highlight threshold to 12 (>=750G)
+    deb_anvil = advise_stat_anvil(
+        None,
+        "51",
+        selected_augments=[],
+        my_items=("3031",),
+        threat=base_threat,
+        active_profile="AD",
+        my_level=12,
+        my_gold=800,
+        headliner_mode="debonair",
+    )
+    assert deb_anvil.should_highlight is True
+    norm_anvil = advise_stat_anvil(
+        None,
+        "51",
+        selected_augments=[],
+        my_items=("3031",),
+        threat=base_threat,
+        active_profile="AD",
+        my_level=12,
+        my_gold=800,
+        headliner_mode="normal",
+    )
+    assert norm_anvil.should_highlight is False
+
+    # 3. Picker combo weighting in K/DA + Command Line reroll upgrade banner
+    sc0 = AugmentScore(
+        augment_id="1001",
+        name="普卡A",
+        rarity="gold",
+        tier="B",
+        raw_win_rate=0.51,
+        smoothed_win_rate=0.51,
+        delta=0.01,
+        games=500,
+        low_sample=False,
+    )
+    sc1 = AugmentScore(
+        augment_id="1002",
+        name="联动卡B",
+        rarity="gold",
+        tier="A",
+        raw_win_rate=0.52,
+        smoothed_win_rate=0.52,
+        delta=0.02,
+        games=500,
+        low_sample=False,
+    )
+    fake_combo = {1: SimpleNamespace(verdict="synergy", verdict_label="联动", combo_delta=6.0, reason="套装联动")}
+    dec_norm, _ = rank_picker_cards([(0, sc0), (1, sc1)], combo_by_slot=fake_combo, headliner_mode="normal")
+    dec_kda, _ = rank_picker_cards([(0, sc0), (1, sc1)], combo_by_slot=fake_combo, headliner_mode="kda")
+    assert dec_kda[1].combo_shift > dec_norm[1].combo_shift
+
+    cmd_banner = format_headliner_picker_hint(
+        "command_line",
+        cards=[SimpleNamespace(augment=SimpleNamespace(rarity="gold"))],
+        decisions=dec_norm,
+        reroll_banner="",
+    )
+    assert "命令行" in cmd_banner and "升阶" in cmd_banner
+    assert get_headliner_mode("maestro").short_name == "4选1"
+
+
+def test_headliner_coach_payload_injection_all_routes() -> None:
+    from hex_helper.bridge.protocol import CoachRequestPayload
+    from hex_helper.coach.gemini_coach import (
+        build_coach_prompt_payload,
+        build_high_snr_prompt_payload,
+        build_picker_fast_prompt_payload,
+    )
+    from hex_helper.config import resolve_thinking_level
+    from hex_helper.scoring.headliner_mode import export_headliner_coach_context
+
+    assert resolve_thinking_level("medium", "headliner_switched", adaptive=True) == "low"
+
+    hl_ctx = export_headliner_coach_context("kda")
+    for reason in ("game_start", "augment_picking", "augment_selected"):
+        req = CoachRequestPayload(
+            request_id=f"req-{reason}",
+            trigger_reason=reason,
+            timestamp="2026-12-13T14:00:00+08:00",
+            dataset_patch="26.24",
+            my_hero={"hero_id": "99", "name": "拉克丝", "gold": 1400, "level": 3, "items": []},
+            match_headliner=hl_ctx,
+        )
+        restored = CoachRequestPayload.from_dict(req.to_dict())
+        assert restored.match_headliner["id"] == "kda"
+
+        hi = build_high_snr_prompt_payload(restored, None)
+        assert hi["match_headliner"]["id"] == "kda"
+        assert "海克斯" in hi["match_headliner"]["rule"]
+
+        legacy = build_coach_prompt_payload(restored, None, high_snr=False)
+        assert legacy["match_headliner"]["id"] == "kda"
+
+    fast = build_picker_fast_prompt_payload(
+        CoachRequestPayload(
+            request_id="req-normal",
+            trigger_reason="augment_picking",
+            timestamp="2026-12-13T14:00:00+08:00",
+            dataset_patch="26.24",
+            my_hero={"hero_id": "99", "name": "拉克丝"},
+            match_headliner={},
+        ),
+        None,
+    )
+    assert "match_headliner" not in fast
+
+
+def test_edge_drawer_headliner_switcher_and_anvil_link(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QApplication
+    from hex_helper.data.static_assets import StaticAssetsManager
+    from hex_helper.data.store import DataStore
+    from hex_helper.ui.edge_drawer import EdgeBuildDrawer
+
+    _app = QApplication.instance() or QApplication([])
+    picked: list[str] = []
+    drawer = EdgeBuildDrawer(on_select_headliner=picked.append)
+    try:
+        assert "常规" in drawer.headliner_btn.text()
+
+        drawer._handle_headliner_select("true_damage")
+        assert picked == ["true_damage"]
+        assert "真伤铁砧" in drawer.headliner_btn.text()
+        assert "铁砧" in drawer.headliner_tip_lbl.text()
+
+        store = DataStore(StaticAssetsManager(tmp_path, fetcher=lambda _u: b"{}"))
+        drawer.refresh_match_view(
+            store=store,
+            hero_id="99",
+            selected_augments=[],
+            my_items=(),
+            my_gold=500.0,
+            threat=_make_threat(),
+            dynamic_recs=[],
+            next_plan=None,
+            my_level=5,
+            my_stats={"attackRange": 550.0},
+            active_profile="AP",
+            headliner_mode="true_damage",
+        )
+        assert not drawer.anvil_hint_lbl.isHidden()
+        assert "⚒ 铁砧首选：" in drawer.anvil_hint_lbl.text()
+
+        drawer.set_headliner_mode("kda", is_manual=True)
+        drawer.refresh_match_view(
+            store=store,
+            hero_id="99",
+            selected_augments=["1001"],
+            my_items=(),
+            my_gold=500.0,
+            threat=_make_threat(),
+            dynamic_recs=[],
+            next_plan=None,
+            my_level=5,
+            active_profile="AP",
+            headliner_mode="kda",
+        )
+        assert "(1/5)" in drawer.aug_hdr_lbl.text()
+
+        # F6 peek expands drawer and auto-collapses when timeout fires after advice arrives
+        drawer.set_expanded(False)
+        drawer.peek_for_coach()
+        assert drawer.is_expanded is True
+        from hex_helper.bridge.protocol import CoachAdvicePayload
+
+        drawer.set_coach_advice(
+            CoachAdvicePayload(
+                request_id="req-f6",
+                tactical_summary="先打前排",
+            ),
+            allow_auto_expand=False,
+            auto_collapse_after=True,
+        )
+        assert drawer._coach_auto_collapse_timer.isActive() is True
+        drawer._on_coach_auto_collapse_timeout()
+        assert drawer.is_expanded is False
+    finally:
+        drawer.close()
+        drawer.deleteLater()
+
+
+def test_screen_capturer_clear_cache_releases_4k_frames() -> None:
+    import numpy as np
+    from hex_helper.vision.capture import ScreenCapturer
+
+    cap = ScreenCapturer(prefer_dxcam=False, lazy=True)
+    dummy = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    cap._store_dx_cache(dummy, (0, 0, 1920, 1080))
+    assert cap._last_dx_frame is not None
+    assert cap._last_dx_full is not None
+    cap.clear_cache()
+    assert cap._last_dx_frame is None
+    assert cap._last_dx_full is None
+    assert cap._last_dx_region is None
+    assert cap._last_dx_full_bbox is None
+
+
+def test_drawer_toggle_build_recs_off_hides_item_cards_and_persists_config(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QApplication
+    from hex_helper.data.store import DataStore
+    from hex_helper.data.static_assets import StaticAssetsManager
+    from hex_helper.ui.edge_drawer import EdgeBuildDrawer
+
+    cfg = AppConfig.from_dict({"drawer_show_build_recs": False})
+    assert cfg.drawer_show_build_recs is False
+    assert AppConfig.from_dict({}).drawer_show_build_recs is True
+
+    _app = QApplication.instance() or QApplication([])
+    toggled: list[bool] = []
+    drawer = EdgeBuildDrawer(on_toggle_build_recs=toggled.append, show_build_recs=True)
+    try:
+        assert not drawer.next_buy_card.isHidden()
+        assert not drawer.roadmap_card.isHidden()
+        assert drawer.build_recs_toggle_btn.text() == "出装:开"
+
+        drawer._toggle_build_recs_clicked()
+        assert toggled == [False]
+        assert drawer.build_recs_toggle_btn.text() == "出装:关"
+        assert drawer.next_buy_card.isHidden()
+        assert drawer.roadmap_card.isHidden()
+        assert drawer.destiny_card.isHidden()
+        assert not drawer.headliner_bar.isHidden()
+        assert not drawer.coach_card.isHidden()
+        assert not drawer.aug_frame.isHidden()
+        assert drawer.pill_gold_lbl.text() == "海克斯"
+
+        # Live match refreshes must keep item recommendation cards hidden while off
+        store = DataStore(StaticAssetsManager(tmp_path, fetcher=lambda _u: b"{}"))
+        drawer.refresh_match_view(
+            store=store,
+            hero_id="99",
+            selected_augments=["1001"],
+            my_items=(),
+            my_gold=1800.0,
+            threat=_make_threat(),
+            dynamic_recs=[],
+            next_plan=None,
+            my_level=7,
+            active_profile="AP",
+        )
+        assert drawer.next_buy_card.isHidden()
+        assert drawer.roadmap_card.isHidden()
+        assert not drawer.aug_frame.isHidden()
+
+        # Re-enabling restores build cards immediately
+        drawer._toggle_build_recs_clicked()
+        assert toggled == [False, True]
+        assert drawer.build_recs_toggle_btn.text() == "出装:开"
+        assert not drawer.next_buy_card.isHidden()
+        assert not drawer.roadmap_card.isHidden()
+    finally:
+        drawer.close()
+        drawer.deleteLater()
+
+
+def test_hotkey_manager_ipc_wake_and_hwnd_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+    from PySide6.QtWidgets import QApplication
+    from hex_helper.ui import win32_window as w32
+
+    _app = QApplication.instance() or QApplication([])
+    woke: list[str] = []
+    fired: list[str] = []
+    reg_calls: list[tuple[int | None, int]] = []
+    unreg_calls: list[tuple[int | None, int]] = []
+
+    monkeypatch.setattr(w32._user32, "IsWindow", lambda h: bool(h))
+    monkeypatch.setattr(
+        w32._user32,
+        "RegisterHotKey",
+        lambda hwnd, hk_id, _mods, _vk: (reg_calls.append((hwnd, hk_id)) or True),
+    )
+    monkeypatch.setattr(
+        w32._user32,
+        "UnregisterHotKey",
+        lambda hwnd, hk_id: (unreg_calls.append((hwnd, hk_id)) or True),
+    )
+
+    mgr = w32.GlobalHotkeyManager(
+        on_activate_instance=lambda: woke.append("ok"),
+        enable_ipc_sink=True,
+    )
+    try:
+        hk_id = mgr.register("F6", lambda: fired.append("f6"))
+        assert hk_id is not None
+        assert len(reg_calls) == 1
+        assert reg_calls[0][0] is not None  # bound to hidden HWND, never NULL
+
+        # WM_HOTKEY dispatches callback
+        msg_hk = w32._MSG(hwnd=reg_calls[0][0], message=w32.WM_HOTKEY, wParam=hk_id, lParam=0)
+        handled, _ = mgr.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg_hk))
+        assert handled is True
+        assert fired == ["f6"]
+
+        # WM_APP_ACTIVATE_INSTANCE wakes existing instance even while hotkeys suspended
+        mgr.set_suspended(True)
+        msg_wake = w32._MSG(hwnd=reg_calls[0][0], message=w32.WM_APP_ACTIVATE_INSTANCE, wParam=0, lParam=0)
+        handled_w, _ = mgr.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg_wake))
+        assert handled_w is True
+        assert woke == ["ok"]
+    finally:
+        mgr.close()
+    assert len(unreg_calls) == 1
+    assert unreg_calls[0] == reg_calls[0]
+
+
+def test_manual_f6_never_silent_on_unlocked_or_unconfigured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QApplication
+    from hex_helper.app import HexHelperController, GameState
+    from hex_helper.ui.edge_drawer import EdgeBuildDrawer
+
+    _app = QApplication.instance() or QApplication([])
+    drawer = EdgeBuildDrawer()
+    try:
+        ctl = HexHelperController.__new__(HexHelperController)
+        ctl._devlab_active = False
+        ctl._commercial = False
+        ctl._cloud_ai_cutoff = False
+        ctl._overlays_hidden_by_user = False
+        ctl._is_full_locked = lambda: False
+        ctl.sm = SimpleNamespace(state=GameState.IDLE, is_degraded_2999=False, active_cards=[], selected_augments=[])
+        ctl._active_hero_id = lambda: ""
+        ctl.edge_drawer = drawer
+        ctl.lookup_window = SimpleNamespace()
+        ctl._latest_advice = None
+
+        drawer.set_expanded(False)
+        res = ctl.trigger_coach_request("manual_f6")
+        assert res is None
+        assert drawer.is_expanded is True
+        assert "锁定英雄" in drawer.coach_content_lbl.text()
+        assert drawer._coach_auto_collapse_timer.isActive() is True
+    finally:
+        drawer.close()
+        drawer.deleteLater()

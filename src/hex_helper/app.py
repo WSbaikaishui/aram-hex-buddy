@@ -86,6 +86,13 @@ from hex_helper.scoring.build_synergy import (
     normalize_item_id,
 )
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items, summarize_destiny_card_hint
+from hex_helper.scoring.headliner_mode import (
+    apply_headliner_to_threat,
+    export_headliner_coach_context,
+    format_headliner_picker_hint,
+    get_headliner_mode,
+    normalize_headliner_id,
+)
 from hex_helper.scoring.matchup_optimizer import (
     ELIXIR_IDS,
     SLOT1_HARD_LATE_AMPLIFIER_IDS,
@@ -353,6 +360,8 @@ class HexStateMachine:
         self.allow_plan_overhaul: bool = False
         self.plan_overhaul_reason: str = ""
         self.manual_profile_override: str = ""
+        self.match_headliner_mode: str = "normal"
+        self.match_headliner_is_manual: bool = False
         self.active_cards: tuple[DetectedCard, ...] = ()
         self.last_offered_cards: tuple[DetectedCard, ...] = ()
         self._active_card_ids: tuple[str, ...] = ()
@@ -386,6 +395,8 @@ class HexStateMachine:
         self.allow_plan_overhaul = False
         self.plan_overhaul_reason = ""
         self.manual_profile_override = ""
+        self.match_headliner_mode = "normal"
+        self.match_headliner_is_manual = False
         self.active_cards = ()
         self.last_offered_cards = ()
         self._active_card_ids = ()
@@ -1311,7 +1322,9 @@ class HexHelperController:
         self._is_mocked_vision = (ScreenCapturer is not _ORIG_SCREEN_CAPTURER) or (
             WinRtOcrEngine is not _ORIG_WINRT_OCR_ENGINE
         )
-        self.capturer = ScreenCapturer(prefer_dxcam=True)
+        # Keep production UI-thread fallback capturer strictly on MSS (prefer_dxcam=False) so it
+        # never competes with HexVisionWorker's MTA dxcam COM singleton (prevents 0xC0000005 crashes).
+        self.capturer = ScreenCapturer(prefer_dxcam=self._is_mocked_vision)
         self._orig_capturer_id = id(self.capturer)
         self.ocr_engine: WinRtOcrEngine | None = None
         self.matcher = AugmentMatcher([])
@@ -1626,6 +1639,7 @@ class HexHelperController:
             on_switch_dataset=self._on_switch_dataset,
             on_manual_hero=self._on_manual_hero,
             on_select_archetype=self._on_select_archetype,
+            on_select_headliner=self._on_select_headliner,
             on_closed_by_user=self._on_drawer_closed_by_user,
             on_switch_tier=self._on_switch_tier,
             on_recharge_click=self.open_recharge_dialog,
@@ -1639,7 +1653,9 @@ class HexHelperController:
             on_manual_remove_item=self._on_manual_remove_item,
             on_plan_b_rescan=self._on_plan_b_rescan,
             on_toggle_screen_recording=self._on_toggle_screen_recording,
+            on_toggle_build_recs=self._on_toggle_drawer_build_recs,
             on_request_restore_game_focus=self._restore_game_focus,
+            show_build_recs=bool(getattr(self.cfg, "drawer_show_build_recs", True)),
             initial_tier=self.cfg.coach_tier,
             initial_pos=self.cfg.drawer_pos,
             initial_size=self.cfg.drawer_size,
@@ -1690,7 +1706,13 @@ class HexHelperController:
 
         # Tray & global hotkeys
         self._setup_tray()
-        self.hotkeys = GlobalHotkeyManager()
+        try:
+            self.hotkeys = GlobalHotkeyManager(
+                on_activate_instance=self._show_lookup,
+                enable_ipc_sink=(not self._is_mocked_vision),
+            )
+        except TypeError:
+            self.hotkeys = GlobalHotkeyManager()
         self.qt_app.installNativeEventFilter(self.hotkeys)
         self._register_hotkeys()
 
@@ -1787,6 +1809,7 @@ class HexHelperController:
         self._icon_verify_timer.timeout.connect(self._on_delayed_icon_verify)
 
         self._sync_screen_recording_overlays(bool(getattr(self.cfg, "allow_screen_recording_overlays", False)))
+        self._sync_drawer_build_recs(bool(getattr(self.cfg, "drawer_show_build_recs", True)))
 
         if show_lookup_on_start:
             self.lookup_window.show()
@@ -1876,6 +1899,27 @@ class HexHelperController:
         self.cfg.allow_screen_recording_overlays = val
         save_config(self.cfg)
         self._sync_screen_recording_overlays(val)
+
+    def _sync_drawer_build_recs(self, enabled: bool) -> None:
+        val = bool(enabled)
+        drawer = getattr(self, "edge_drawer", None)
+        if drawer is not None and hasattr(drawer, "set_show_build_recs"):
+            try:
+                drawer.set_show_build_recs(val)
+            except Exception:
+                pass
+        lw = getattr(self, "lookup_window", None)
+        if lw is not None and hasattr(lw, "sync_drawer_build_recs_checkbox"):
+            try:
+                lw.sync_drawer_build_recs_checkbox(val)
+            except Exception:
+                pass
+
+    def _on_toggle_drawer_build_recs(self, enabled: bool) -> None:
+        val = bool(enabled)
+        self.cfg.drawer_show_build_recs = val
+        save_config(self.cfg)
+        self._sync_drawer_build_recs(val)
 
     def _restore_game_focus(self) -> None:
         try:
@@ -2526,9 +2570,11 @@ class HexHelperController:
     def _register_hotkeys(self) -> None:
         self._reload_hotkeys()
         failed_map = getattr(self.hotkeys, "last_failed_hotkeys", None)
+        occupied_fields = getattr(self, "_hotkey_os_occupied", None) or {}
+        critical_conflict = any(k in occupied_fields for k in ("call_coach", "toggle_drawer", "force_scan"))
         if (
             isinstance(failed_map, dict)
-            and len(failed_map) >= 3
+            and (critical_conflict or len(failed_map) >= 2)
             and not getattr(self, "_hotkey_conflict_toast_shown", False)
         ):
             self._hotkey_conflict_toast_shown = True
@@ -2536,10 +2582,10 @@ class HexHelperController:
             err_codes = sorted({int(v) for v in failed_map.values() if v})
             err_tag = f" (Win32 err={','.join(str(c) for c in err_codes)})" if err_codes else ""
             msg = (
-                f"检测到 {len(failed_map)} 个默认热键（{keys_preview} 等）被其他程序占用{err_tag}，"
+                f"检测到 {len(failed_map)} 个默认热键（{keys_preview}）被其他程序占用{err_tag}，"
                 "点击此通知或在「设置 -> 自定义全局快捷键」重新绑定。"
             )
-            logger.warning("Global hotkey batch conflict at startup: %s", failed_map)
+            logger.warning("Global hotkey conflict at startup: %s", failed_map)
             tray = getattr(self, "tray", None)
             if tray is not None:
                 try:
@@ -3198,6 +3244,7 @@ class HexHelperController:
             if not self.combo_overlay.isVisible():
                 self.combo_overlay.show_overlay()
         self._sync_screen_recording_overlays(bool(getattr(cfg, "allow_screen_recording_overlays", False)))
+        self._sync_drawer_build_recs(bool(getattr(cfg, "drawer_show_build_recs", True)))
         self._reload_hotkeys()
         self._refresh_coach_online_ui()
         self._refresh_diagnostics()
@@ -3350,6 +3397,53 @@ class HexHelperController:
             and self._last_live.enemies
         ):
             self.trigger_coach_request("archetype_switched")
+
+    def _on_select_headliner(self, mode_id: str) -> None:
+        norm = normalize_headliner_id(mode_id)
+        spec = get_headliner_mode(norm)
+        prev = normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal"))
+        self.sm.match_headliner_mode = norm
+        self.sm.match_headliner_is_manual = norm != "normal"
+        if norm == "first_prismatic":
+            self._match_is_first_prismatic = True
+            if self.store.active_match_mode != "first-prismatic":
+                if self.store.switch_match_mode("first-prismatic"):
+                    self._auto_switched_first_prismatic = True
+                    self.log_ring.update_match_meta(dataset_mode="first-prismatic")
+            self.edge_drawer.set_match_mode_badge("首棱彩局")
+        elif prev == "first_prismatic" and norm != "first_prismatic":
+            target_ds = (self.cfg.dataset_mode or "normal").strip() or "normal"
+            if self.store.active_match_mode != target_ds:
+                self.store.switch_match_mode(target_ds)
+                self.log_ring.update_match_meta(dataset_mode=target_ds)
+            self._auto_switched_first_prismatic = False
+            self._match_is_first_prismatic = False
+            self.edge_drawer.set_match_mode_badge("")
+        if hasattr(self.edge_drawer, "set_headliner_mode"):
+            self.edge_drawer.set_headliner_mode(norm, is_manual=self.sm.match_headliner_is_manual)
+        logger.info("Match headliner mode switched: %s -> %s (%s)", prev, norm, spec.name)
+        self._latest_advice = None
+        self._mark_coach_invalidated()
+        self.edge_drawer.set_coach_advice(None)
+        self._last_drawer_refresh_sig = None
+        self._save_match_state()
+        self._refresh_drawer_view()
+        if (
+            self.sm.state == GameState.AUGMENT_PICKING
+            and self.sm.active_cards
+            and not self._overlays_hidden_by_user
+            and not self._is_full_locked()
+        ):
+            self._render_augment_badges(self.sm.active_cards)
+        hid = self._active_hero_id()
+        if (
+            self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING)
+            and hid
+            and self._is_any_coach_online()
+            and self._last_live is not None
+            and self._last_live.enemies
+        ):
+            self.trigger_coach_request("headliner_switched")
 
     def _recompute_overhaul_reason_from_selected(self) -> str:
         """Derive active overhaul label strictly from currently owned augments (drops removed/corrected ones)."""
@@ -5430,7 +5524,20 @@ class HexHelperController:
         )
         if allow_brief_expand and advice.opening_brief:
             self._mark_overlay_open("edge_drawer", "auto_brief_expand")
-        self.edge_drawer.set_coach_advice(advice, allow_auto_expand=allow_brief_expand)
+        want_f6_collapse = bool(
+            trig_reason in ("manual_f6", "headliner_switched")
+            and not advice.opening_brief
+            and not self._is_full_locked()
+            and self.sm.state != GameState.AUGMENT_PICKING
+        )
+        try:
+            self.edge_drawer.set_coach_advice(
+                advice,
+                allow_auto_expand=allow_brief_expand,
+                auto_collapse_after=want_f6_collapse,
+            )
+        except TypeError:
+            self.edge_drawer.set_coach_advice(advice, allow_auto_expand=allow_brief_expand)
         self.lookup_window.set_coach_advice(advice)
         hid = self._active_hero_id()
         hero = self.store.get_hero(hid) if hid else None
@@ -5739,6 +5846,8 @@ class HexHelperController:
                 "locked_next_item": self.sm.locked_next_item,
                 "plan_overhaul_reason": self.sm.plan_overhaul_reason,
                 "manual_profile_override": getattr(self.sm, "manual_profile_override", ""),
+                "match_headliner_mode": normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal")),
+                "match_headliner_is_manual": bool(getattr(self.sm, "match_headliner_is_manual", False)),
                 "saved_at": time.time(),
             }
             self._match_state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5798,6 +5907,12 @@ class HexHelperController:
             restored_prof = str(data.get("manual_profile_override") or "").strip().upper()
             if restored_prof and not self.sm.manual_profile_override:
                 self.sm.manual_profile_override = restored_prof
+            restored_hl = normalize_headliner_id(data.get("match_headliner_mode"))
+            if restored_hl != "normal" and normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal")) == "normal":
+                self.sm.match_headliner_mode = restored_hl
+                self.sm.match_headliner_is_manual = bool(data.get("match_headliner_is_manual", False))
+                if hasattr(self.edge_drawer, "set_headliner_mode"):
+                    self.edge_drawer.set_headliner_mode(restored_hl, is_manual=self.sm.match_headliner_is_manual)
             self.sm.plan_overhaul_reason = self._recompute_overhaul_reason_from_selected()
             logger.info(
                 "Restored live match state across restart: augs=%s plan=%s",
@@ -5879,7 +5994,11 @@ class HexHelperController:
                 logger.info("Match ended -> restored dataset mode to %s", target_mode)
         self._auto_switched_first_prismatic = False
         self._match_is_first_prismatic = False
+        self.sm.match_headliner_mode = "normal"
+        self.sm.match_headliner_is_manual = False
         self.edge_drawer.set_match_mode_badge("")
+        if hasattr(self.edge_drawer, "set_headliner_mode"):
+            self.edge_drawer.set_headliner_mode("normal", is_manual=False)
         return switched
 
     def _maybe_auto_switch_first_prismatic(self, cards: tuple[DetectedCard, ...]) -> bool:
@@ -5898,6 +6017,10 @@ class HexHelperController:
             and all(c.augment.rarity == "prismatic" for c in cards)
         ):
             self._match_is_first_prismatic = True
+            if not getattr(self.sm, "match_headliner_is_manual", False):
+                self.sm.match_headliner_mode = "first_prismatic"
+                if hasattr(self.edge_drawer, "set_headliner_mode"):
+                    self.edge_drawer.set_headliner_mode("first_prismatic", is_manual=False)
             if self.cfg.auto_first_prismatic_mode:
                 if self.store.active_match_mode != "first-prismatic":
                     if self.store.switch_match_mode("first-prismatic"):
@@ -10402,15 +10525,41 @@ class HexHelperController:
             self._last_combo_verdict = verdict
             combo_by_slot = {vc.slot_index: vc for vc in verdict.cards}
 
-        decisions, reroll_banner = rank_picker_cards(
-            [(c.slot_index, sc) for c, sc in scored_cards],
-            combo_by_slot=combo_by_slot,
-            game_time_s=gt_s,
-            round_index=round_idx,
-        )
+        if (
+            len(cards) >= 4
+            and not getattr(self.sm, "match_headliner_is_manual", False)
+            and normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal")) == "normal"
+        ):
+            self.sm.match_headliner_mode = "maestro"
+            if hasattr(self.edge_drawer, "set_headliner_mode"):
+                self.edge_drawer.set_headliner_mode("maestro", is_manual=False)
+            logger.info("4-card augment picker detected -> auto-detected headliner mode: maestro (音乐大师)")
+
+        hl_mode = normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal"))
+        try:
+            decisions, reroll_banner = rank_picker_cards(
+                [(c.slot_index, sc) for c, sc in scored_cards],
+                combo_by_slot=combo_by_slot,
+                game_time_s=gt_s,
+                round_index=round_idx,
+                headliner_mode=hl_mode,
+            )
+        except TypeError:
+            decisions, reroll_banner = rank_picker_cards(
+                [(c.slot_index, sc) for c, sc in scored_cards],
+                combo_by_slot=combo_by_slot,
+                game_time_s=gt_s,
+                round_index=round_idx,
+            )
         any_valid_sample = any(sc.games >= 30 for _c, sc in scored_cards)
         if not reroll_banner and not any_valid_sample and verdict is not None and verdict.reroll_advice:
             reroll_banner = verdict.reroll_advice
+        reroll_banner = format_headliner_picker_hint(
+            hl_mode,
+            cards=cards,
+            decisions=decisions,
+            reroll_banner=reroll_banner,
+        )
 
         if devlab_on and not is_bonus_offer:
             offer_cards: list[dict[str, Any]] = []
@@ -10678,6 +10827,10 @@ class HexHelperController:
                 has_high_items=has_high_items,
             )
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
+        hl_mode = normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal"))
+        hl_is_manual = bool(getattr(self.sm, "match_headliner_is_manual", False))
+        if ed is not None and hasattr(ed, "set_headliner_mode"):
+            ed.set_headliner_mode(hl_mode, is_manual=hl_is_manual)
         game_time = float(self._current_game_time_s() or 0.0)
 
         threat: MatchupThreatProfile | None = None
@@ -10685,24 +10838,34 @@ class HexHelperController:
         next_plan: NextBuyPlan | None = None
         active_prof = pref_prof
         if hid and self.store.is_loaded:
+            hl_threat_override: MatchupThreatProfile | None = None
+            if hl_mode != "normal":
+                try:
+                    base_threat = analyze_matchup_threats(self.store, allies, enemies)
+                    hl_threat_override = apply_headliner_to_threat(base_threat, hl_mode)
+                except Exception:
+                    hl_threat_override = None
             try:
-                threat, dyn_recs = optimize_next_items(
-                    store=self.store,
-                    hero_id=hid,
-                    my_items=my_items,
-                    my_gold=my_gold,
-                    selected_augments=self.sm.selected_augments,
-                    allies=allies,
-                    enemies=enemies,
-                    limit=4,
-                    committed_plan=self.sm.committed_plan,
-                    locked_next_item=self.sm.locked_next_item,
-                    my_player=self._last_live.my_player if self._last_live else None,
-                    collect_breakdown=devlab_on,
-                    data_band_mode=band_mode,
-                    preferred_profile=pref_prof,
-                    game_time=game_time,
-                )
+                opt_kwargs: dict[str, Any] = {
+                    "store": self.store,
+                    "hero_id": hid,
+                    "my_items": my_items,
+                    "my_gold": my_gold,
+                    "selected_augments": self.sm.selected_augments,
+                    "allies": allies,
+                    "enemies": enemies,
+                    "limit": 4,
+                    "committed_plan": self.sm.committed_plan,
+                    "locked_next_item": self.sm.locked_next_item,
+                    "my_player": self._last_live.my_player if self._last_live else None,
+                    "collect_breakdown": devlab_on,
+                    "data_band_mode": band_mode,
+                    "preferred_profile": pref_prof,
+                    "game_time": game_time,
+                }
+                if hl_threat_override is not None:
+                    opt_kwargs["_threat_override"] = hl_threat_override
+                threat, dyn_recs = optimize_next_items(**opt_kwargs)
             except TypeError:
                 try:
                     threat, dyn_recs = optimize_next_items(
@@ -10876,23 +11039,43 @@ class HexHelperController:
             active_prof,
             is_manual=bool(pref_prof and any(t.profile == pref_prof for t in arch_templates)),
         )
-        self.edge_drawer.refresh_match_view(
-            store=self.store,
-            hero_id=hid,
-            selected_augments=self.sm.selected_augments,
-            my_items=my_items,
-            my_gold=my_gold,
-            threat=threat,
-            dynamic_recs=dyn_recs,
-            next_plan=next_plan,
-            my_level=int(self._last_live.my_player.level)
-            if (self._last_live is not None and self._last_live.my_player is not None)
-            else 0,
-            my_stats=dict(self._last_live.my_stats)
-            if (self._last_live is not None and self._last_live.my_stats)
-            else None,
-            active_profile=active_prof,
-        )
+        try:
+            self.edge_drawer.refresh_match_view(
+                store=self.store,
+                hero_id=hid,
+                selected_augments=self.sm.selected_augments,
+                my_items=my_items,
+                my_gold=my_gold,
+                threat=threat,
+                dynamic_recs=dyn_recs,
+                next_plan=next_plan,
+                my_level=int(self._last_live.my_player.level)
+                if (self._last_live is not None and self._last_live.my_player is not None)
+                else 0,
+                my_stats=dict(self._last_live.my_stats)
+                if (self._last_live is not None and self._last_live.my_stats)
+                else None,
+                active_profile=active_prof,
+                headliner_mode=hl_mode,
+            )
+        except TypeError:
+            self.edge_drawer.refresh_match_view(
+                store=self.store,
+                hero_id=hid,
+                selected_augments=self.sm.selected_augments,
+                my_items=my_items,
+                my_gold=my_gold,
+                threat=threat,
+                dynamic_recs=dyn_recs,
+                next_plan=next_plan,
+                my_level=int(self._last_live.my_player.level)
+                if (self._last_live is not None and self._last_live.my_player is not None)
+                else 0,
+                my_stats=dict(self._last_live.my_stats)
+                if (self._last_live is not None and self._last_live.my_stats)
+                else None,
+                active_profile=active_prof,
+            )
         combo_plan = self._refresh_combo_plan_view()
         if devlab_on and self._action_tracker is not None and hid and dyn_recs:
             try:
@@ -11129,6 +11312,24 @@ class HexHelperController:
             )
         return out
 
+    def _peek_drawer_for_manual_f6(self, *, auto_collapse_ms: int | None = None) -> None:
+        """Show and expand the right-edge drawer on manual F6 so feedback is never silently hidden."""
+        try:
+            full_locked = bool(self._is_full_locked())
+        except AttributeError:
+            full_locked = False
+        if (
+            bool(getattr(self, "_overlays_hidden_by_user", False))
+            or full_locked
+            or self.sm.state == GameState.AUGMENT_PICKING
+            or not hasattr(self.edge_drawer, "peek_for_coach")
+        ):
+            return
+        if hasattr(self.edge_drawer, "isVisible") and not self.edge_drawer.isVisible():
+            if hasattr(self.edge_drawer, "show_overlay"):
+                self.edge_drawer.show_overlay()
+        self.edge_drawer.peek_for_coach(auto_collapse_ms=auto_collapse_ms)
+
     def trigger_coach_request(
         self,
         reason: str = "manual_f6",
@@ -11153,6 +11354,8 @@ class HexHelperController:
                 "暂未收到参谋回写" in self.lookup_window.coach_page_body.text() or not self._latest_advice
             ):
                 self.lookup_window.coach_page_body.setText(hint)
+            if reason == "manual_f6":
+                self._peek_drawer_for_manual_f6(auto_collapse_ms=5_000)
             return None
 
         # WS-3: Block blind manual_f6 during CHAMP_SELECT when enemy roster is unknown
@@ -11167,6 +11370,7 @@ class HexHelperController:
                 self.edge_drawer.set_coach_pending(False)
                 self.edge_drawer.coach_content_lbl.setText(hint)
                 self.edge_drawer.coach_content_lbl.setToolTip(hint)
+            self._peek_drawer_for_manual_f6(auto_collapse_ms=5_000)
             return None
 
         # WS-3: In 2999-degraded mode, trigger a fresh Plan B pre-scan BEFORE sending manual_f6
@@ -11183,6 +11387,7 @@ class HexHelperController:
                 worker.enqueue_command("plan_b_rescan")
                 if not self._cloud_ai_cutoff:
                     self.edge_drawer.set_coach_pending(True, pending_label="⏳ 扫画面同步后推演…")
+                self._peek_drawer_for_manual_f6()
                 return None
             game_rect = find_game_window()
             if game_rect is not None and getattr(self, "capturer", None) is not None:
@@ -11222,6 +11427,7 @@ class HexHelperController:
                 if not self._cloud_ai_cutoff:
                     self.edge_drawer.set_coach_pending(False)
                     self.edge_drawer.coach_content_lbl.setToolTip("局势与 10 秒前一致，当前建议已是最新")
+                self._peek_drawer_for_manual_f6(auto_collapse_ms=6_000)
                 return None
             self._last_manual_f6_sig = f6_sig
             self._last_manual_f6_mono = now_m
@@ -11394,12 +11600,22 @@ class HexHelperController:
                             game_time_s=gt_s,
                         )
             combo_by_slot_tc = {vc.slot_index: vc for vc in picker_verdict.cards} if picker_verdict is not None else {}
-            picker_decisions, picker_reroll_banner = rank_picker_cards(
-                [(c.slot_index, sc) for c, sc in scored_cards_tc],
-                combo_by_slot=combo_by_slot_tc,
-                game_time_s=gt_s,
-                round_index=round_idx_tc,
-            )
+            hl_mode_tc = normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal"))
+            try:
+                picker_decisions, picker_reroll_banner = rank_picker_cards(
+                    [(c.slot_index, sc) for c, sc in scored_cards_tc],
+                    combo_by_slot=combo_by_slot_tc,
+                    game_time_s=gt_s,
+                    round_index=round_idx_tc,
+                    headliner_mode=hl_mode_tc,
+                )
+            except TypeError:
+                picker_decisions, picker_reroll_banner = rank_picker_cards(
+                    [(c.slot_index, sc) for c, sc in scored_cards_tc],
+                    combo_by_slot=combo_by_slot_tc,
+                    game_time_s=gt_s,
+                    round_index=round_idx_tc,
+                )
             any_valid_sample_tc = any(sc.games >= 30 for _c, sc in scored_cards_tc)
             if (
                 not picker_reroll_banner
@@ -11503,6 +11719,9 @@ class HexHelperController:
             and (self._last_live.allies or self._last_live.enemies)
         ):
             threat_ctx = analyze_matchup_threats(self.store, self._last_live.allies, self._last_live.enemies)
+            hl_for_threat = normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal"))
+            if hl_for_threat != "normal":
+                threat_ctx = apply_headliner_to_threat(threat_ctx, hl_for_threat)
         try:
             combo_plan = build_combo_plan(
                 store=self.store,
@@ -11682,6 +11901,7 @@ class HexHelperController:
             ),
             augment_combo_context=combo_ctx_payload,
             lobby_scout=self._lobby_scout.to_coach_context() if self._lobby_scout is not None else {},
+            match_headliner=export_headliner_coach_context(getattr(self.sm, "match_headliner_mode", "normal")),
         )
         meta_map = getattr(self, "_last_coach_req_meta", None)
         if not isinstance(meta_map, dict):
@@ -11731,12 +11951,18 @@ class HexHelperController:
         dispatched = False
         if self._commercial:
             if self.cfg.coach_mode == "off":
+                if reason == "manual_f6":
+                    self._peek_drawer_for_manual_f6(auto_collapse_ms=6_000)
                 return req
             if self.cloud_client is None or not self.cloud_client.is_logged_in:
                 self._on_cloud_cutoff("NOT_LOGGED_IN", "请先登录账号启用云端 AI 参谋", {})
+                if reason == "manual_f6":
+                    self._peek_drawer_for_manual_f6(auto_collapse_ms=6_000)
                 return req
             if self._cloud_ai_cutoff:
                 self._refresh_coach_online_ui()
+                if reason == "manual_f6":
+                    self._peek_drawer_for_manual_f6(auto_collapse_ms=6_000)
                 return req
             if self.cloud_coach is not None:
                 tier = _normalize_coach_tier(self.cfg.coach_tier)
@@ -11802,11 +12028,20 @@ class HexHelperController:
                 self.edge_drawer.set_coach_error("请先在「AI 参谋」页配置 OpenAI 兼容接口 Key 或本地 Base URL")
             elif self.cfg.coach_mode == "agy_cli":
                 self.edge_drawer.set_coach_error("未找到本机 agy 可执行文件，请先安装并登录 Antigravity CLI")
+            elif self.cfg.coach_mode == "off":
+                if reason == "manual_f6" and hasattr(self.edge_drawer, "set_coach_error"):
+                    self.edge_drawer.set_coach_error("AI 参谋已关闭，请在「AI 参谋」页开启")
             elif self._is_any_coach_online():
                 if reason != "pre_death_warmup" or self._latest_advice is None:
                     self.edge_drawer.set_coach_pending(True)
+            elif reason == "manual_f6" and not dispatched and hasattr(self.edge_drawer, "set_coach_error"):
+                self.edge_drawer.set_coach_error("未配置 AI 参谋：请先在「AI 参谋」页配置 AGY / OpenAI / Gemini")
+        if not dispatched and reason == "manual_f6":
+            self._peek_drawer_for_manual_f6(auto_collapse_ms=8_000)
         if dispatched:
             self.ai_calls_this_match += 1
+            if reason == "manual_f6":
+                self._peek_drawer_for_manual_f6()
             if reason == "pre_death_warmup":
                 self._last_warmup_dispatched_mono = time.monotonic()
                 self._last_warmup_dispatched_enemy_sig = (
@@ -11947,8 +12182,11 @@ class HexHelperController:
         with self._get_lcu_lock():
             lcu_creds = self.lcu.creds
             lcu_err = self.lcu.last_error
+        hl_spec = get_headliner_mode(getattr(self.sm, "match_headliner_mode", "normal"))
+        hl_src = "手动" if getattr(self.sm, "match_headliner_is_manual", False) else "自动/默认"
         lines = [
             f"状态机阶段：{self.sm.state.value}",
+            f"本局头牌模式：{hl_spec.name}（{hl_src}）",
             f"客户端语言：{loc_label}",
             f"当前数据集：{format_display_patch(self.store.descriptor.patch) if self.store.descriptor else '未加载'} / {mode_tag}",
             f"缓存目录：{self.data_dir}",
@@ -11998,7 +12236,11 @@ class HexHelperController:
         self._cancel_augment_remove_coach_defer("shutdown")
         self._cancel_game_start_coach_defer("shutdown")
         self._icon_verify_timer.stop()
-        self.hotkeys.unregister_all()
+        close_hk = getattr(self.hotkeys, "close", None)
+        if callable(close_hk):
+            close_hk()
+        else:
+            self.hotkeys.unregister_all()
         try:
             self.qt_app.removeNativeEventFilter(self.hotkeys)
         except Exception:

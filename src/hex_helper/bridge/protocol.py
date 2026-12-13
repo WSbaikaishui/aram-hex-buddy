@@ -39,6 +39,7 @@ class CoachRequestPayload:
     hero_signature_hint: dict[str, Any] = field(default_factory=dict)
     augment_combo_context: dict[str, Any] = field(default_factory=dict)
     lobby_scout: dict[str, Any] = field(default_factory=dict)
+    match_headliner: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -62,6 +63,7 @@ class CoachRequestPayload:
             hero_signature_hint=dict(raw.get("hero_signature_hint") or {}),
             augment_combo_context=dict(raw.get("augment_combo_context") or {}),
             lobby_scout=dict(raw.get("lobby_scout") or {}),
+            match_headliner=dict(raw.get("match_headliner") or {}),
         )
 
 

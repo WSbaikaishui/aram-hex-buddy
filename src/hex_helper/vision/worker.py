@@ -8,6 +8,7 @@ probing, and <0.25ms degraded-mode gray-screen death detection off the Qt UI thr
 from __future__ import annotations
 
 import ctypes
+import gc
 import logging
 import sys
 import threading
@@ -860,6 +861,11 @@ class HexVisionWorker:
             self._clear_picker_slot_refs()
             self._last_plan_b_scan_mono = 0.0
             self._last_frame_bgr = None
+            if self._capturer is not None:
+                clear_cap = getattr(self._capturer, "clear_cache", None)
+                if callable(clear_cap):
+                    clear_cap()
+            gc.collect()
             return False
 
         if cmd == "update_rois":
@@ -1073,6 +1079,12 @@ class HexVisionWorker:
                     wait_s = next_full
             else:
                 self._clear_picker_slot_refs()
+                if self._last_frame_bgr is not None:
+                    self._last_frame_bgr = None
+                    if self._capturer is not None:
+                        clear_cap = getattr(self._capturer, "clear_cache", None)
+                        if callable(clear_cap):
+                            clear_cap()
                 wait_s = self.IDLE_WAIT_INTERVAL_S
 
             self._wake_event.wait(timeout=wait_s)

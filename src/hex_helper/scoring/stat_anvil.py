@@ -19,6 +19,7 @@ from hex_helper.scoring.build_synergy import (
     SENNA_HERO_ID,
     UPGRADE_IE_AUGMENT_ID,
 )
+from hex_helper.scoring.headliner_mode import get_headliner_mode
 from hex_helper.scoring.matchup_optimizer import (
     MatchupThreatProfile,
     analyze_inventory_slots,
@@ -157,6 +158,7 @@ def advise_stat_anvil(
     my_stats: Mapping[str, Any] | None = None,
     active_profile: str = "",
     is_full_build: bool = False,
+    headliner_mode: str = "normal",
 ) -> StatAnvilAdvice:
     """Compute ranked 14-stat Stat Anvil preferences and fountain visibility hint."""
     style = _resolve_anvil_style(store, hero_id, selected_augments, my_items, active_profile=active_profile)
@@ -185,6 +187,11 @@ def advise_stat_anvil(
             boost("法术穿透", 65, "敌方多人堆魔抗")
         if threat.enemy_cc_score >= 2.8:
             boost("韧性", 95, "敌方硬控密集")
+
+    # 1.5 Headliner mode stat adjustments
+    mode_spec = get_headliner_mode(headliner_mode)
+    if mode_spec.mode_id == "arcade":
+        boost("全能吸血", 20, "比特狂飙团战持续拉扯")
 
     # 2. Picked augment mechanism synergies
     combo_db = get_augment_combo_db()
@@ -287,10 +294,15 @@ def advise_stat_anvil(
     highlight_reason = ""
     if has_anvil_augment:
         highlight_reason = "已拿属性铁砧海克斯"
+    elif mode_spec.anvil_early_highlight:
+        highlight_reason = f"{mode_spec.name}局：击杀/拆塔掉落属性与棱彩铁砧"
     elif full_now or complete_cnt >= 5:
         highlight_reason = "成装已齐，多余金币可买属性铁砧"
-    elif int(my_level or 0) >= 16 and float(my_gold or 0.0) >= 750.0:
-        highlight_reason = "高等级余钱可买属性铁砧"
+    elif int(my_level or 0) >= int(mode_spec.anvil_min_level) and float(my_gold or 0.0) >= 750.0:
+        if mode_spec.anvil_min_level < 16:
+            highlight_reason = f"{mode_spec.name}高经济局，余钱可买属性铁砧"
+        else:
+            highlight_reason = "高等级余钱可买属性铁砧"
 
     top_reasons: list[str] = []
     for r in useful[:2]:

@@ -106,16 +106,28 @@ class WinRtOcrEngine:
 
         h, w = bgra.shape[:2]
         writer = DataWriter()
-        writer.write_bytes(np.ascontiguousarray(bgra).tobytes())
-        buf = writer.detach_buffer()
-        sb = SoftwareBitmap.create_copy_from_buffer(
-            buf,
-            BitmapPixelFormat.BGRA8,
-            int(w),
-            int(h),
-            BitmapAlphaMode.PREMULTIPLIED,
-        )
-        result = await self._engine.recognize_async(sb)
+        sb = None
+        try:
+            writer.write_bytes(np.ascontiguousarray(bgra).tobytes())
+            buf = writer.detach_buffer()
+            sb = SoftwareBitmap.create_copy_from_buffer(
+                buf,
+                BitmapPixelFormat.BGRA8,
+                int(w),
+                int(h),
+                BitmapAlphaMode.PREMULTIPLIED,
+            )
+            result = await self._engine.recognize_async(sb)
+        finally:
+            if sb is not None:
+                try:
+                    sb.close()
+                except Exception:
+                    pass
+            try:
+                writer.close()
+            except Exception:
+                pass
         lines: list[OcrLine] = []
         for line in result.lines:
             text = (line.text or "").strip()

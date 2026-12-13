@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import inspect
 import json
 import logging
 import os
 import sys
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -21,10 +23,43 @@ from hex_helper.setup.preflight import run_windows_preflight
 ERROR_ALREADY_EXISTS = 183
 
 
+_CRASH_LOG_HANDLE: Any = None
+
+
+def _install_crash_handlers(log_dir: Path) -> None:
+    global _CRASH_LOG_HANDLE
+    try:
+        crash_path = log_dir / "crash_faulthandler.log"
+        _CRASH_LOG_HANDLE = crash_path.open("a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=_CRASH_LOG_HANDLE, all_threads=True)
+    except Exception:
+        pass
+
+    def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        logging.getLogger(__name__).critical(
+            "Uncaught main-thread exception",
+            exc_info=(exc_type, exc_value, exc_tb),
+        )
+
+    def _thread_hook(args: threading.ExceptHookArgs) -> None:
+        logging.getLogger(__name__).critical(
+            "Uncaught background thread exception in %s",
+            getattr(args.thread, "name", "unknown"),
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thread_hook
+
+
 def _setup_logging() -> None:
     data_dir = get_app_data_dir()
     log_dir = data_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    _install_crash_handlers(log_dir)
     handlers: list[logging.Handler] = [
         RotatingFileHandler(
             log_dir / "hex_helper.log",
@@ -179,7 +214,14 @@ def main(argv: list[str] | None = None) -> int:
         logger.warning("Failed checking/healing legacy uninstall_hexhelper.cmd", exc_info=True)
     mutex = _acquire_single_instance_mutex()
     if mutex is None:
-        logger.info("HexHelper is already running; skipping duplicate launch.")
+        woke = False
+        try:
+            from hex_helper.ui.win32_window import notify_existing_instance
+
+            woke = notify_existing_instance()
+        except Exception:
+            woke = False
+        logger.info("HexHelper is already running; skipping duplicate launch (woke_existing=%s).", woke)
         return 0
 
     try:
@@ -234,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             verified_modules: list[str] = []
             for mod_name in (
                 "hex_helper.scoring.stat_anvil",
+                "hex_helper.scoring.headliner_mode",
                 "hex_helper.coach.external_providers",
                 *(
                     ("hex_helper.bridge.agent_bridge", "google.genai")

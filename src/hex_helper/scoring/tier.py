@@ -232,10 +232,14 @@ def rank_picker_cards(
     *,
     game_time_s: float = 0.0,
     round_index: int = 0,
+    headliner_mode: str = "normal",
 ) -> tuple[list[UnifiedAugmentDecision], str]:
     """Compute unified scores, apply live synergy/conflict/late-stacker re-ranking, and preserve all-weak reroll guard."""
+    from hex_helper.scoring.headliner_mode import get_headliner_mode
+
     combo_map = combo_by_slot or {}
     pair_map = pair_deltas or {}
+    mode_spec = get_headliner_mode(headliner_mode)
     is_late_stacker_window = (int(round_index or 0) >= 4) or (float(game_time_s or 0.0) >= 690.0)
 
     prelim: list[dict[str, Any]] = []
@@ -304,6 +308,8 @@ def rank_picker_cards(
                     else "第4轮收官叠层周期不足 · 叠层卡大幅折价，优先即时战力"
                 )
 
+        if combo_shift > 0 and mode_spec.combo_shift_mult != 1.0:
+            combo_shift = min(13.0, combo_shift * mode_spec.combo_shift_mult)
         combo_shift = round(combo_shift, 1)
 
         pair_shift = 0.0
