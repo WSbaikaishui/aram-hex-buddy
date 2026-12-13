@@ -1508,18 +1508,19 @@ def test_lookup_window_puzzle_toolbar_updates_and_renders_cracked_tag() -> None:
     )
     try:
         lw.set_puzzle_summary(
-            LocalPuzzleSummary(matches_count=42, players_total=168, rated_players=95),
+            LocalPuzzleSummary(matches_count=42, players_total=168, rated_players=95, relation_edges=19),
             status_note="本次新增 12 局",
         )
         assert "42 局" in lw.scout_puzzle_lbl.text()
+        assert "19 对开黑关系" in lw.scout_puzzle_lbl.text()
         assert "95 人已出分" in lw.scout_puzzle_lbl.text()
         assert "本次新增 12 局" in lw.scout_puzzle_lbl.text()
 
-        lw.set_puzzle_crawling(True, "滚雪球扩展中...")
-        assert lw.scout_snowball_btn.text() == "停止扩展"
-        assert "滚雪球扩展中" in lw.scout_puzzle_lbl.text()
+        lw.set_puzzle_crawling(True, "关系网查隐藏中...")
+        assert lw.scout_snowball_btn.text() == "停止查询"
+        assert "关系网查隐藏" in lw.scout_puzzle_lbl.text()
         lw.set_puzzle_crawling(False)
-        assert lw.scout_snowball_btn.text() == "滚雪球扩展"
+        assert lw.scout_snowball_btn.text() == "关系网查隐藏"
 
         lw.scout_snowball_btn.click()
         assert toggled == ["snowball"]
@@ -1536,11 +1537,13 @@ def test_lookup_window_puzzle_toolbar_updates_and_renders_cracked_tag() -> None:
             aram_games=3,
             kda=0.0,
             streak_tag="",
-            premade_group="",
+            premade_group="车队A",
             hidden_history=True,
             is_unrated=False,
             eval_tier="上等马",
-            eval_tags=("拼图3场",),
+            eval_tags=("拼图3场", "熟人3局"),
+            relation_buddies=2,
+            relation_note="曾与你同局3场（同队2场胜率100%）",
         )
         snap = LobbyScoutSnapshot(
             my_team=(),
@@ -1556,8 +1559,121 @@ def test_lookup_window_puzzle_toolbar_updates_and_renders_cracked_tag() -> None:
         labels = [lbl.text() for lbl in lw.scout_container.findChildren(QLabel)]
         assert any("已破隐藏" in t for t in labels)
         assert any("拼图3场" in t for t in labels)
+        assert any("熟人3局" in t for t in labels)
         assert not any("KDA 0.0" in t for t in labels)
     finally:
         lw.close()
         lw.deleteLater()
         app.processEvents()
+
+
+def test_relation_network_passive_record_hidden_premade_and_429_circuit_breaker(tmp_path: Path) -> None:
+    import httpx
+    from hex_helper.aram_elo.local_puzzle_store import LocalEloPuzzleStore
+    from hex_helper.aram_elo.seed_crawler import LcuMatchHistoryAdapter
+    from hex_helper.game.lobby_scout import scout_lobby_readonly
+
+    # 1. Verify HTTP 429 hard circuit breaker (0 retries + immediate short-circuit on next call)
+    calls = {"n": 0}
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, json={"message": "Rate limit exceeded"})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="https://127.0.0.1:9999")
+    adapter = LcuMatchHistoryAdapter(
+        http_client=client, min_interval_s=0.0, jitter_s=0.0, stop_on_429=True, max_transient_retries=2
+    )
+    assert adapter.fetch_player_matches("p1") == []
+    assert adapter.rate_limited is True
+    assert calls["n"] == 1
+    # Subsequent call must short-circuit without sending any HTTP request
+    assert adapter.fetch_game_detail(12345) is None
+    assert calls["n"] == 1
+
+    # 2. Passive zero-extra-request recording builds co-play Relationship Graph (zero raw PUUID on disk)
+    team1 = ["puuid_me", "puuid_hid_duo", "puuid_pub_buddy", "puuid_a4", "puuid_a5"]
+    team2 = ["puuid_e1", "puuid_e2", "puuid_e3", "puuid_e4", "puuid_e5"]
+
+    def _mk_detail(gid: int) -> dict:
+        idents, parts = [], []
+        for idx, p in enumerate(team1 + team2, start=1):
+            tid = 100 if idx <= 5 else 200
+            idents.append({"participantId": idx, "player": {"puuid": p, "gameName": f"G{idx}"}})
+            parts.append(
+                {
+                    "participantId": idx,
+                    "teamId": tid,
+                    "championId": 100 + idx,
+                    "stats": {"win": tid == 100, "kills": 8, "deaths": 4, "assists": 12},
+                }
+            )
+        return {
+            "gameId": gid,
+            "platformId": "HN1",
+            "queueId": 2400,
+            "gameMode": "KIWI",
+            "gameVersion": "26.24.1",
+            "gameDuration": 860,
+            "gameCreation": 1_760_100_000_000 + gid * 1000,
+            "participantIdentities": idents,
+            "participants": parts,
+        }
+
+    store = LocalEloPuzzleStore(base_dir=tmp_path / "rel_store", min_games_for_lookup=2)
+    added1, _ = store.record_lcu_game_detail(_mk_detail(9001))
+    added2, summary = store.record_lcu_game_detail(_mk_detail(9002))
+    added_dup, _ = store.record_lcu_game_detail(_mk_detail(9002))
+    assert added1 is True
+    assert added2 is True
+    assert added_dup is False
+    assert summary.matches_count == 2
+    assert summary.relation_edges >= 20  # C(5,2)*2 = 20 same-team pairs across both teams
+
+    # Zero raw PUUID in relations.json
+    rel_disk = store.relations_path.read_text(encoding="utf-8")
+    assert "puuid_hid_duo" not in rel_disk
+    assert "puuid_pub_buddy" not in rel_disk
+
+    # Buddy-first priority lookup resolves public buddy for hidden player from session bridge
+    buddies = store.resolve_priority_buddy_puuids(["puuid_hid_duo"], candidate_public_puuids=["puuid_e1"])
+    assert "puuid_pub_buddy" in buddies
+
+    # 3. LobbyScout catches HIDDEN-HISTORY premade duo & familiar face tag via relation_lookup with 0 extra HTTP!
+    class _FakeLcu:
+        def get_gameflow_session(self):
+            return {
+                "gameData": {
+                    "teamOne": [
+                        {"puuid": "puuid_me", "summonerName": "Me", "championId": 101},
+                        {"puuid": "puuid_hid_duo", "summonerName": "HiddenDuo", "championId": 102},
+                        {"puuid": "puuid_pub_buddy", "summonerName": "PublicBuddy", "championId": 103},
+                    ],
+                    "teamTwo": [
+                        {"puuid": "puuid_e1", "summonerName": "Rival", "championId": 106},
+                    ],
+                }
+            }
+
+        def get_ranked_stats(self, _puuid: str):
+            return {}
+
+        def get_match_history(self, _puuid: str, count: int = 15):
+            return []  # Even if ALL match histories are hidden/empty, relation graph catches premade!
+
+    snap = scout_lobby_readonly(
+        _FakeLcu(),
+        None,
+        my_puuid="puuid_me",
+        pace_s=0.0,
+        elo_lookup=store.to_elo_lookup(),
+        relation_lookup=store.to_relation_lookup(),
+    )
+    assert snap is not None
+    hid_card = next(c for c in snap.my_team if c.puuid == "puuid_hid_duo")
+    buddy_card = next(c for c in snap.my_team if c.puuid == "puuid_pub_buddy")
+    assert hid_card.premade_group != ""
+    assert hid_card.premade_group == buddy_card.premade_group
+    assert hid_card.relation_buddies >= 1
+    assert "历史同队2局" in hid_card.relation_note
+    assert any(t.startswith("熟人2局") or t.startswith("拼图2场") for t in hid_card.eval_tags)

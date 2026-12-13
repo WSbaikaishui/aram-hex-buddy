@@ -2997,14 +2997,14 @@ class LookupWindow(QWidget):
         pbl.setContentsMargins(10, 5, 10, 5)
         pbl.setSpacing(8)
 
-        pz_badge = QLabel("雪球拼图库")
+        pz_badge = QLabel("关系网 · 拼图库")
         pz_badge.setStyleSheet(
             "background-color: rgba(20, 184, 166, 36); border: 1px solid rgba(45, 212, 191, 120); "
             "border-radius: 5px; padding: 2px 7px; color: #5EEAD4; font-size: 10px; font-weight: bold;"
         )
         pbl.addWidget(pz_badge)
 
-        self.scout_puzzle_lbl = QLabel("已收录 0 局 · 0 人（空闲点右侧滚雪球，同分段隐藏战绩也能出分）")
+        self.scout_puzzle_lbl = QLabel("已收录 0 局 · 0 对开黑关系（每局自动零请求记录，支持与群友互导）")
         self.scout_puzzle_lbl.setStyleSheet(
             "border: none; background: transparent; color: #CBD5E1; font-size: 11px;"
         )
@@ -3017,7 +3017,7 @@ class LookupWindow(QWidget):
             "QPushButton:hover { background-color: rgba(51, 65, 85, 240); border-color: #2DD4BF; color: #FFFFFF; }"
             "QPushButton:disabled { color: #64748B; border-color: rgba(148, 163, 184, 30); }"
         )
-        self.scout_snowball_btn = QPushButton("滚雪球扩展")
+        self.scout_snowball_btn = QPushButton("关系网查隐藏")
         self.scout_snowball_btn.setFixedHeight(24)
         self.scout_snowball_btn.setStyleSheet(
             "QPushButton { background-color: rgba(13, 148, 136, 48); "
@@ -3026,8 +3026,8 @@ class LookupWindow(QWidget):
             "QPushButton:hover { background-color: rgba(20, 184, 166, 86); color: #FFFFFF; }"
         )
         self.scout_snowball_btn.setToolTip(
-            "空闲时从自己最近对局出发，只读限速向外滚雪球拉取同分段公开战绩，\n"
-            "自动拼出隐藏战绩路人的胜率与 Elo 分；进入游戏自动暂停。"
+            "优先通过本局隐藏战绩玩家的已知「开黑搭子/熟人」定向查战绩，\n"
+            "慢速拟人间隔（1.2~1.65秒/次，单轮上限10人/25局），遇 429 限流立刻熔断停手，进游戏自动暂停。"
         )
         self.scout_snowball_btn.clicked.connect(self._handle_toggle_snowball_clicked)
         pbl.addWidget(self.scout_snowball_btn)
@@ -3120,26 +3120,27 @@ class LookupWindow(QWidget):
             self._on_export_elo_puzzle(path)
 
     def set_puzzle_summary(self, summary: Any, *, status_note: str = "") -> None:
-        """Update the Snowball Elo Puzzle toolbar summary text."""
+        """Update the Relation Network & Elo Puzzle toolbar summary text."""
         self._puzzle_summary_cache = summary
         if not hasattr(self, "scout_puzzle_lbl") or self.scout_puzzle_lbl is None:
             return
         matches_n = max(0, int(getattr(summary, "matches_count", 0) or 0))
         players_n = max(0, int(getattr(summary, "players_total", 0) or 0))
         rated_n = max(0, int(getattr(summary, "rated_players", 0) or 0))
+        rel_n = max(0, int(getattr(summary, "relation_edges", 0) or 0))
         if matches_n > 0:
-            base = f"已收录 {matches_n} 局 · {players_n} 人（{rated_n} 人已出分）"
+            base = f"已收录 {matches_n} 局 · {players_n} 人（{rel_n} 对开黑关系 · {rated_n} 人已出分）"
         else:
-            base = "已收录 0 局 · 0 人（空闲点右侧滚雪球，同分段隐藏战绩也能出分）"
+            base = "已收录 0 局 · 0 对开黑关系（每局自动零请求记录，支持与群友互导）"
         note = str(status_note or "").strip()
         self.scout_puzzle_lbl.setText(f"{base} · {note}" if note else base)
 
     def set_puzzle_crawling(self, crawling: bool, note: str = "") -> None:
-        """Toggle snowball crawl active state in the toolbar."""
+        """Toggle relation-network crawl active state in the toolbar."""
         self._puzzle_crawling = bool(crawling)
         if hasattr(self, "scout_snowball_btn") and self.scout_snowball_btn is not None:
             if self._puzzle_crawling:
-                self.scout_snowball_btn.setText("停止扩展")
+                self.scout_snowball_btn.setText("停止查询")
                 self.scout_snowball_btn.setStyleSheet(
                     "QPushButton { background-color: rgba(225, 29, 72, 58); "
                     "border: 1px solid rgba(251, 113, 133, 165); border-radius: 6px; "
@@ -3147,7 +3148,7 @@ class LookupWindow(QWidget):
                     "QPushButton:hover { background-color: rgba(225, 29, 72, 96); color: #FFFFFF; }"
                 )
             else:
-                self.scout_snowball_btn.setText("滚雪球扩展")
+                self.scout_snowball_btn.setText("关系网查隐藏")
                 self.scout_snowball_btn.setStyleSheet(
                     "QPushButton { background-color: rgba(13, 148, 136, 48); "
                     "border: 1px solid rgba(45, 212, 191, 145); border-radius: 6px; "
@@ -3381,14 +3382,23 @@ class LookupWindow(QWidget):
             bot_row.addWidget(st_pill)
 
         eval_tags = tuple(getattr(card, "eval_tags", ()) or ())
+        rel_note = str(getattr(card, "relation_note", "") or "").strip()
+        if rel_note:
+            row.setToolTip(f"关系网络：{rel_note}")
         for etag in eval_tags[:2]:
             is_puzzle_tag = etag.startswith("拼图")
+            is_rel_tag = etag.startswith("熟人") or etag.startswith("关系网")
             is_warn_tag = etag in ("红温警告", "敢死队", "输出低迷")
             tag_lbl = QLabel(etag)
             if is_puzzle_tag:
                 tag_qss = (
                     "background-color: rgba(16, 185, 129, 36); border: 1px solid rgba(52, 211, 153, 145); "
                     "border-radius: 5px; padding: 1px 5px; color: #6EE7B7; font-size: 10px; font-weight: bold;"
+                )
+            elif is_rel_tag:
+                tag_qss = (
+                    "background-color: rgba(168, 85, 247, 36); border: 1px solid rgba(192, 132, 252, 145); "
+                    "border-radius: 5px; padding: 1px 5px; color: #E9D5FF; font-size: 10px; font-weight: bold;"
                 )
             elif is_warn_tag:
                 tag_qss = (
@@ -3401,6 +3411,8 @@ class LookupWindow(QWidget):
                     "border-radius: 5px; padding: 1px 5px; color: #7DD3FC; font-size: 10px;"
                 )
             tag_lbl.setStyleSheet(tag_qss)
+            if rel_note and (is_rel_tag or is_puzzle_tag):
+                tag_lbl.setToolTip(rel_note)
             bot_row.addWidget(tag_lbl)
         bot_row.addStretch(1)
         mid.addLayout(bot_row)

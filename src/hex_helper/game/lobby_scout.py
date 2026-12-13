@@ -8,7 +8,7 @@ import hashlib
 import logging
 import math
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from hex_helper.aram_elo.protocol import hash_puuid
 
@@ -117,6 +117,8 @@ class PlayerScoutCard:
     eval_tags: tuple[str, ...] = ()
     avg_dpm: int = 0
     dmg_gold_ratio: float = 0.0
+    relation_buddies: int = 0
+    relation_note: str = ""
 
 
 def _is_rated_card(card: PlayerScoutCard) -> bool:
@@ -680,11 +682,22 @@ def _build_selection_lookup(game_data: dict[str, Any]) -> tuple[dict[str, str], 
     return by_puuid, by_sid
 
 
+def _hash_puuid_safe(puuid: str) -> str:
+    clean = str(puuid or "").strip()
+    if not clean:
+        return ""
+    try:
+        return hash_puuid(clean)
+    except ValueError:
+        return ""
+
+
 def _assign_team_premades(
     cards: list[PlayerScoutCard],
     game_ids_by_idx: list[set[int]],
     *,
     exclude_game_id: int = 0,
+    relation_lookup: dict[str, dict[str, dict[str, int]]] | None = None,
 ) -> tuple[list[PlayerScoutCard], list[list[PlayerScoutCard]]]:
     n = len(cards)
     parent = list(range(n))
@@ -707,14 +720,25 @@ def _assign_team_premades(
         (gids - {exclude_game_id}) if exclude_game_id > 0 else gids
         for gids in game_ids_by_idx
     ]
+    hashes: list[str] = [_hash_puuid_safe(c.puuid) for c in cards]
+    graph_linked_notes: dict[int, list[str]] = defaultdict(list)
+
     for i in range(n):
-        if len(filtered_ids[i]) < 2:
-            continue
         for j in range(i + 1, n):
-            if len(filtered_ids[j]) < 2:
-                continue
-            if len(filtered_ids[i] & filtered_ids[j]) >= 2:
+            linked_live = len(filtered_ids[i]) >= 2 and len(filtered_ids[j]) >= 2 and len(filtered_ids[i] & filtered_ids[j]) >= 2
+            linked_graph = False
+            st_games = 0
+            if isinstance(relation_lookup, dict) and hashes[i] and hashes[j]:
+                edge = (relation_lookup.get(hashes[i]) or {}).get(hashes[j])
+                if isinstance(edge, dict):
+                    st_games = int(edge.get("st") or 0)
+                    if st_games >= 2:
+                        linked_graph = True
+            if linked_live or linked_graph:
                 _union(i, j)
+                if linked_graph and st_games >= 2:
+                    graph_linked_notes[i].append(f"与{cards[j].champion_name}历史同队{st_games}局")
+                    graph_linked_notes[j].append(f"与{cards[i].champion_name}历史同队{st_games}局")
 
     comps: dict[int, list[int]] = defaultdict(list)
     for idx in range(n):
@@ -727,12 +751,68 @@ def _assign_team_premades(
         for idx in idxs:
             label_by_idx[idx] = label
 
-    updated_cards = [
-        replace(card, premade_group=label_by_idx.get(idx, ""))
-        for idx, card in enumerate(cards)
-    ]
+    updated_cards: list[PlayerScoutCard] = []
+    for idx, card in enumerate(cards):
+        note_parts = graph_linked_notes.get(idx) or []
+        note = " · ".join(note_parts[:2]) if note_parts else card.relation_note
+        updated_cards.append(
+            replace(card, premade_group=label_by_idx.get(idx, ""), relation_note=note)
+        )
     groups = [[updated_cards[idx] for idx in idxs] for idxs in multi_comps]
     return updated_cards, groups
+
+
+def _enrich_cards_with_relations(
+    cards: list[PlayerScoutCard],
+    *,
+    my_puuid: str,
+    relation_lookup: dict[str, dict[str, dict[str, int]]] | None,
+) -> list[PlayerScoutCard]:
+    """Attach zero-HTTP-cost relationship-network tags and tooltips (buddies, familiar faces, hidden premades)."""
+    if not isinstance(relation_lookup, dict) or not relation_lookup:
+        return cards
+    my_ph = _hash_puuid_safe(my_puuid)
+    out: list[PlayerScoutCard] = []
+    for card in cards:
+        ph = _hash_puuid_safe(card.puuid)
+        peers = relation_lookup.get(ph) if ph else None
+        if not isinstance(peers, dict) or not peers:
+            out.append(card)
+            continue
+        buddies = sum(1 for info in peers.values() if isinstance(info, dict) and int(info.get("st") or 0) >= 2)
+        notes: list[str] = [card.relation_note] if card.relation_note else []
+        tags = list(card.eval_tags)
+
+        if my_ph and ph != my_ph:
+            me_edge = peers.get(my_ph)
+            if isinstance(me_edge, dict):
+                co_me = int(me_edge.get("co") or 0)
+                st_me = int(me_edge.get("st") or 0)
+                sw_me = int(me_edge.get("sw") or 0)
+                if co_me >= 2:
+                    if st_me >= 2:
+                        wr_pct = int(round((sw_me / max(1, st_me)) * 100))
+                        notes.append(f"曾与你同局{co_me}场（同队{st_me}场胜率{wr_pct}%）")
+                    else:
+                        notes.append(f"曾与你同局{co_me}场")
+                    fam_tag = f"熟人{co_me}局"
+                    if fam_tag not in tags:
+                        tags.append(fam_tag)
+
+        if buddies > 0:
+            notes.append(f"关系网收录 {buddies} 位开黑搭子")
+        if card.hidden_history and card.premade_group and not any(t.startswith("关系网") for t in tags):
+            tags.append("关系网车队")
+
+        out.append(
+            replace(
+                card,
+                relation_buddies=buddies,
+                relation_note=" | ".join(notes),
+                eval_tags=tuple(tags[:2]),
+            )
+        )
+    return out
 
 
 def _lookup_elo_entry(
@@ -800,6 +880,7 @@ def _scout_teams_readonly(
     sel_by_sid: dict[str, str] | None = None,
     pace_s: float = 0.08,
     elo_lookup: dict[str, dict[str, Any]] | None = None,
+    relation_lookup: dict[str, dict[str, dict[str, int]]] | None = None,
     exclude_premade_game_id: int = 0,
 ) -> LobbyScoutSnapshot | None:
     if not team_one_raw and not team_two_raw:
@@ -938,10 +1019,22 @@ def _scout_teams_readonly(
         team_two_gids.append(gids)
 
     team_one_cards, team_one_premades = _assign_team_premades(
-        team_one_cards, team_one_gids, exclude_game_id=exclude_premade_game_id
+        team_one_cards,
+        team_one_gids,
+        exclude_game_id=exclude_premade_game_id,
+        relation_lookup=relation_lookup,
     )
     team_two_cards, team_two_premades = _assign_team_premades(
-        team_two_cards, team_two_gids, exclude_game_id=exclude_premade_game_id
+        team_two_cards,
+        team_two_gids,
+        exclude_game_id=exclude_premade_game_id,
+        relation_lookup=relation_lookup,
+    )
+    team_one_cards = _enrich_cards_with_relations(
+        team_one_cards, my_puuid=resolved_my_puuid, relation_lookup=relation_lookup
+    )
+    team_two_cards = _enrich_cards_with_relations(
+        team_two_cards, my_puuid=resolved_my_puuid, relation_lookup=relation_lookup
     )
 
     local_on_team_two = bool(
@@ -1005,6 +1098,7 @@ def scout_lobby_readonly(
     my_puuid: str = "",
     pace_s: float = 0.08,
     elo_lookup: dict[str, dict[str, Any]] | None = None,
+    relation_lookup: dict[str, dict[str, dict[str, int]]] | None = None,
 ) -> LobbyScoutSnapshot | None:
     """Scout all 10 lobby players using strictly read-only LCU GET calls with graceful degradation."""
     try:
@@ -1036,6 +1130,7 @@ def scout_lobby_readonly(
         sel_by_sid=sel_by_sid,
         pace_s=pace_s,
         elo_lookup=elo_lookup,
+        relation_lookup=relation_lookup,
     )
 
 
@@ -1045,6 +1140,8 @@ def scout_last_match_readonly(
     my_puuid: str = "",
     pace_s: float = 0.05,
     elo_lookup: dict[str, dict[str, Any]] | None = None,
+    relation_lookup: dict[str, dict[str, dict[str, int]]] | None = None,
+    on_game_detail: Callable[[dict[str, Any]], None] | None = None,
 ) -> LobbyScoutSnapshot | None:
     """Fallback read-only scout for the most recent completed match (10 players) when not in-game."""
     resolved_my_puuid = _resolve_my_puuid(lcu, my_puuid)
@@ -1088,6 +1185,11 @@ def scout_last_match_readonly(
         return None
     if not isinstance(detail, dict):
         return None
+    if callable(on_game_detail):
+        try:
+            on_game_detail(detail)
+        except Exception:
+            pass
 
     ident_by_pid: dict[int, dict[str, Any]] = {}
     for ident in detail.get("participantIdentities") or []:
@@ -1133,6 +1235,7 @@ def scout_last_match_readonly(
         resolved_my_puuid=resolved_my_puuid,
         pace_s=pace_s,
         elo_lookup=elo_lookup,
+        relation_lookup=relation_lookup,
         exclude_premade_game_id=game_id,
     )
 
@@ -1143,6 +1246,7 @@ def scout_champ_select_allies_readonly(
     my_puuid: str = "",
     pace_s: float = 0.04,
     elo_lookup: dict[str, dict[str, Any]] | None = None,
+    relation_lookup: dict[str, dict[str, dict[str, int]]] | None = None,
 ) -> LobbyScoutSnapshot | None:
     """Read-only scout of local team (5 allies) during ChampSelect (enemies are hidden by Riot)."""
     get_cs = getattr(lcu, "get_champ_select_session", None)
@@ -1199,6 +1303,7 @@ def scout_champ_select_allies_readonly(
         resolved_my_puuid=resolved_my_puuid,
         pace_s=pace_s,
         elo_lookup=elo_lookup,
+        relation_lookup=relation_lookup,
     )
 
 
@@ -1208,23 +1313,35 @@ def scout_active_or_last_match_readonly(
     my_puuid: str = "",
     pace_s: float = 0.05,
     elo_lookup: dict[str, dict[str, Any]] | None = None,
+    relation_lookup: dict[str, dict[str, dict[str, int]]] | None = None,
+    on_game_detail: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[LobbyScoutSnapshot | None, str]:
     """Scout active game if in-game/loading, allies if in ChampSelect, else last completed match.
 
     Returns ``(snapshot, source)`` where ``source`` is ``"live"``, ``"loading"``,
     ``"champ_select"``, ``"last_match"``, or ``"empty"``.
     """
-    live = scout_lobby_readonly(lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup)
+    live = scout_lobby_readonly(
+        lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup, relation_lookup=relation_lookup
+    )
     if live is not None and len(live.enemy_team) > 0:
         return live, "live"
     if live is not None and len(live.my_team) > 0:
         return live, "champ_select"
     cs_allies = scout_champ_select_allies_readonly(
-        lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup
+        lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup, relation_lookup=relation_lookup
     )
     if cs_allies is not None and len(cs_allies.my_team) > 0:
         return cs_allies, "champ_select"
-    last = scout_last_match_readonly(lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup)
+    last = scout_last_match_readonly(
+        lcu,
+        store,
+        my_puuid=my_puuid,
+        pace_s=pace_s,
+        elo_lookup=elo_lookup,
+        relation_lookup=relation_lookup,
+        on_game_detail=on_game_detail,
+    )
     if last is not None:
         return last, "last_match"
     return None, "empty"

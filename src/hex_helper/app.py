@@ -7909,10 +7909,19 @@ class HexHelperController:
         self.edge_drawer.set_lobby_scout(None)
         scout_lcu, should_close = self._make_lobby_scout_lcu()
         elo_lookup = self._get_local_elo_lookup()
+        rel_lookup = self._get_local_relation_lookup()
 
-        def _worker(mk: str, lcu_handle: Any, close_after: bool, lookup: dict[str, dict[str, Any]] | None) -> None:
+        def _worker(
+            mk: str,
+            lcu_handle: Any,
+            close_after: bool,
+            lookup: dict[str, dict[str, Any]] | None,
+            relations: dict[str, dict[str, dict[str, int]]] | None,
+        ) -> None:
             try:
-                snap = scout_lobby_readonly(lcu_handle, self.store, elo_lookup=lookup)
+                snap = scout_lobby_readonly(
+                    lcu_handle, self.store, elo_lookup=lookup, relation_lookup=relations
+                )
             except Exception as exc:
                 logger.debug("Background LobbyScout failed: %s", exc)
                 snap = None
@@ -7927,7 +7936,7 @@ class HexHelperController:
 
         threading.Thread(
             target=_worker,
-            args=(match_key, scout_lcu, should_close, elo_lookup),
+            args=(match_key, scout_lcu, should_close, elo_lookup, rel_lookup),
             name="HexLobbyScout",
             daemon=True,
         ).start()
@@ -7942,6 +7951,85 @@ class HexHelperController:
         except Exception:
             return None
 
+    def _get_local_relation_lookup(self) -> dict[str, dict[str, dict[str, int]]] | None:
+        store = getattr(self, "local_elo_store", None)
+        if store is None:
+            return None
+        try:
+            rel = store.to_relation_lookup()
+            return rel if rel else None
+        except Exception:
+            return None
+
+    def _register_scout_session_puuids(self, snap: LobbyScoutSnapshot | None) -> None:
+        store = getattr(self, "local_elo_store", None)
+        if store is None or snap is None:
+            return
+        try:
+            pub_puuids = [
+                c.puuid
+                for c in (*snap.my_team, *snap.enemy_team)
+                if c.puuid and not c.hidden_history
+            ]
+            if pub_puuids:
+                store.register_session_puuids(pub_puuids)
+        except Exception:
+            pass
+
+    def _on_passive_game_detail(self, detail: dict[str, Any]) -> None:
+        """Passively record an already-fetched 10-player match detail into local relation/Elo graph."""
+        store = getattr(self, "local_elo_store", None)
+        if store is None or not isinstance(detail, dict):
+            return
+        try:
+            added, summary = store.record_lcu_game_detail(detail)
+        except Exception as exc:
+            logger.debug("Passive game detail recording failed: %s", exc)
+            return
+        if added and not self._stop_event.is_set():
+            def _notify() -> None:
+                lw = getattr(self, "lookup_window", None)
+                if lw is not None and hasattr(lw, "set_puzzle_summary"):
+                    lw.set_puzzle_summary(summary, status_note="已自动收录本局关系网 +1")
+
+            self.ui_invoker.invoke.emit(_notify)
+
+    def _passive_record_finished_match(self, game_id: int) -> None:
+        """Fetch a single completed match detail once after EOG to passively grow relation graph."""
+        gid = int(game_id or 0)
+        if gid <= 0 or getattr(self, "local_elo_store", None) is None:
+            return
+        if getattr(self, "_last_passively_recorded_gid", 0) == gid:
+            return
+        self._last_passively_recorded_gid = gid
+        scout_lcu, should_close = self._make_lobby_scout_lcu()
+
+        def _worker(target_gid: int, lcu_handle: Any, close_after: bool) -> None:
+            try:
+                if self._stop_event.wait(2.5):
+                    return
+                get_detail = getattr(lcu_handle, "get_match_history_game_detail", None)
+                if not callable(get_detail):
+                    return
+                detail = get_detail(target_gid)
+                if isinstance(detail, dict):
+                    self._on_passive_game_detail(detail)
+            except Exception as exc:
+                logger.debug("Passive EOG match record failed for %s: %s", target_gid, exc)
+            finally:
+                if close_after:
+                    try:
+                        lcu_handle.close()
+                    except Exception:
+                        pass
+
+        threading.Thread(
+            target=_worker,
+            args=(gid, scout_lcu, should_close),
+            name="HexPassiveRelationRecord",
+            daemon=True,
+        ).start()
+
     def _maybe_start_champ_select_scout(self, session_key: str) -> None:
         """Auto-scout our 5 allies during ChampSelect (read-only LCU GET, once per lobby)."""
         if not self.cfg.lobby_scout_enabled or not session_key:
@@ -7954,12 +8042,19 @@ class HexHelperController:
             lw.set_lobby_scout_loading(True, "选人阶段 · 正在读取我方 5 人隐藏分与连胜/车队...")
         scout_lcu, should_close = self._make_lobby_scout_lcu()
         elo_lookup = self._get_local_elo_lookup()
+        rel_lookup = self._get_local_relation_lookup()
 
-        def _worker(sk: str, lcu_handle: Any, close_after: bool, lookup: dict[str, dict[str, Any]] | None) -> None:
+        def _worker(
+            sk: str,
+            lcu_handle: Any,
+            close_after: bool,
+            lookup: dict[str, dict[str, Any]] | None,
+            relations: dict[str, dict[str, dict[str, int]]] | None,
+        ) -> None:
             snap: LobbyScoutSnapshot | None = None
             try:
                 snap = scout_champ_select_allies_readonly(
-                    lcu_handle, self.store, pace_s=0.04, elo_lookup=lookup
+                    lcu_handle, self.store, pace_s=0.04, elo_lookup=lookup, relation_lookup=relations
                 )
             except Exception as exc:
                 logger.debug("ChampSelect ally scout failed: %s", exc)
@@ -7980,6 +8075,7 @@ class HexHelperController:
                     return
                 if getattr(self, "_pregame_lobby_scout", None) is not None:
                     return
+                self._register_scout_session_puuids(snap)
                 lw_inner = getattr(self, "lookup_window", None)
                 if lw_inner is not None and hasattr(lw_inner, "set_lobby_scout"):
                     if snap is not None:
@@ -7992,7 +8088,7 @@ class HexHelperController:
 
         threading.Thread(
             target=_worker,
-            args=(session_key, scout_lcu, should_close, elo_lookup),
+            args=(session_key, scout_lcu, should_close, elo_lookup, rel_lookup),
             name="HexChampSelectScout",
             daemon=True,
         ).start()
@@ -8020,11 +8116,19 @@ class HexHelperController:
             lw.set_lobby_scout_loading(True, "读条界面 · 正在自动读取敌我 10 人隐藏分与战力评价...")
         scout_lcu, should_close = self._make_lobby_scout_lcu()
         elo_lookup = self._get_local_elo_lookup()
+        rel_lookup = self._get_local_relation_lookup()
 
-        def _worker(lcu_handle: Any, close_after: bool, lookup: dict[str, dict[str, Any]] | None) -> None:
+        def _worker(
+            lcu_handle: Any,
+            close_after: bool,
+            lookup: dict[str, dict[str, Any]] | None,
+            relations: dict[str, dict[str, dict[str, int]]] | None,
+        ) -> None:
             snap: LobbyScoutSnapshot | None = None
             try:
-                snap = scout_lobby_readonly(lcu_handle, self.store, pace_s=0.04, elo_lookup=lookup)
+                snap = scout_lobby_readonly(
+                    lcu_handle, self.store, pace_s=0.04, elo_lookup=lookup, relation_lookup=relations
+                )
             except Exception as exc:
                 logger.debug("LoadingScreen LobbyScout failed: %s", exc)
             finally:
@@ -8039,6 +8143,7 @@ class HexHelperController:
                 if self._stop_event.is_set():
                     return
                 if snap is not None and len(snap.enemy_team) > 0:
+                    self._register_scout_session_puuids(snap)
                     self._pregame_lobby_scout = (time.monotonic(), snap)
                     self._lobby_scout = snap
                     lw_inner = getattr(self, "lookup_window", None)
@@ -8058,7 +8163,7 @@ class HexHelperController:
 
         threading.Thread(
             target=_worker,
-            args=(scout_lcu, should_close, elo_lookup),
+            args=(scout_lcu, should_close, elo_lookup, rel_lookup),
             name="HexLoadingLobbyScout",
             daemon=True,
         ).start()
@@ -8073,6 +8178,7 @@ class HexHelperController:
             self._cancel_game_start_coach_defer("not in game")
             return
         self._lobby_scout = snap
+        self._register_scout_session_puuids(snap)
         game_time_s = float(self._last_live.game_time or 0.0) if self._last_live else 0.0
         self.edge_drawer.set_lobby_scout(snap, game_time_s=game_time_s)
         lw = getattr(self, "lookup_window", None)
@@ -8132,8 +8238,14 @@ class HexHelperController:
         self._manual_scout_in_flight = True
         scout_lcu, should_close = self._make_lobby_scout_lcu()
         elo_lookup = self._get_local_elo_lookup()
+        rel_lookup = self._get_local_relation_lookup()
 
-        def _worker(lcu_handle: Any, close_after: bool, lookup: dict[str, dict[str, Any]] | None) -> None:
+        def _worker(
+            lcu_handle: Any,
+            close_after: bool,
+            lookup: dict[str, dict[str, Any]] | None,
+            relations: dict[str, dict[str, dict[str, int]]] | None,
+        ) -> None:
             snap: LobbyScoutSnapshot | None = None
             source = "empty"
             err = ""
@@ -8143,6 +8255,8 @@ class HexHelperController:
                     self.store,
                     pace_s=0.04,
                     elo_lookup=lookup,
+                    relation_lookup=relations,
+                    on_game_detail=self._on_passive_game_detail,
                 )
                 if snap is None:
                     err = "暂未检测到对局或最近战绩（请确认已打开英雄联盟客户端，且至少完成过 1 局游戏）"
@@ -8160,6 +8274,7 @@ class HexHelperController:
                 self._manual_scout_in_flight = False
                 if self._stop_event.is_set():
                     return
+                self._register_scout_session_puuids(snap)
                 lw = getattr(self, "lookup_window", None)
                 if lw is not None and hasattr(lw, "set_lobby_scout"):
                     lw.set_lobby_scout(snap, source=source, error=err)
@@ -8169,13 +8284,13 @@ class HexHelperController:
 
         threading.Thread(
             target=_worker,
-            args=(scout_lcu, should_close, elo_lookup),
+            args=(scout_lcu, should_close, elo_lookup, rel_lookup),
             name="HexManualLobbyScout",
             daemon=True,
         ).start()
 
     def _on_toggle_snowball_crawl(self) -> None:
-        """Start or stop local read-only BFS snowball crawl to expand hidden-history Elo puzzle graph."""
+        """Start or stop low-rate relation-first buddy lookup & safe puzzle crawl (429 circuit breaker)."""
         store = getattr(self, "local_elo_store", None)
         lw = getattr(self, "lookup_window", None)
         if store is None:
@@ -8183,31 +8298,55 @@ class HexHelperController:
         if getattr(self, "_snowball_in_flight", False):
             self._snowball_stop_event.set()
             if lw is not None and hasattr(lw, "set_puzzle_crawling"):
-                lw.set_puzzle_crawling(True, "正在安全停止并重算本地 Elo 拼图...")
+                lw.set_puzzle_crawling(True, "正在安全停止并重算本地关系网与隐藏分...")
             return
         if self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING):
             if lw is not None and hasattr(lw, "set_puzzle_summary"):
-                lw.set_puzzle_summary(store.summary(), status_note="对局中已暂停滚雪球（返回大厅再扩展）")
+                lw.set_puzzle_summary(store.summary(), status_note="对局中已暂停查询（返回大厅再扩展）")
             return
+
+        # Prioritize known public-history buddies of hidden-history players currently shown in Tab 4
+        priority_buddies: list[str] = []
+        active_snap = (
+            getattr(lw, "_lobby_scout_snapshot", None) if lw is not None else None
+        ) or getattr(self, "_lobby_scout", None)
+        if active_snap is not None:
+            all_cards = (*active_snap.my_team, *active_snap.enemy_team)
+            hidden_puuids = [c.puuid for c in all_cards if c.puuid and c.hidden_history]
+            public_puuids = [c.puuid for c in all_cards if c.puuid and not c.hidden_history]
+            if hidden_puuids:
+                priority_buddies = store.resolve_priority_buddy_puuids(
+                    hidden_puuids,
+                    candidate_public_puuids=public_puuids,
+                    limit=6,
+                )
 
         self._snowball_in_flight = True
         self._snowball_stop_event.clear()
+        mode_hint = (
+            f"优先通过 {len(priority_buddies)} 位搭子查本局隐藏号（慢速 1.2s+/次 · 遇429秒熔断）..."
+            if priority_buddies
+            else "慢速关系网扩展中（1.2s+/次 · 上限10人/25局 · 遇429秒熔断）..."
+        )
         if lw is not None and hasattr(lw, "set_puzzle_crawling"):
-            lw.set_puzzle_crawling(True, "滚雪球扩展中（只读限速 · 进对局自动暂停）...")
+            lw.set_puzzle_crawling(True, mode_hint)
 
         preferred_lockfile = str(getattr(self.cfg, "lockfile_path", "") or "")
 
-        def _worker() -> None:
+        def _worker(buddies: list[str]) -> None:
             added = 0
             err_msg = ""
             summary = store.summary()
             try:
                 added, summary = store.run_snowball_crawl(
                     preferred_lockfile=preferred_lockfile,
-                    max_players=35,
-                    max_matches=120,
+                    priority_buddy_puuids=buddies,
+                    max_players=10,
+                    max_matches=25,
                     max_depth=2,
-                    min_interval_s=0.25,
+                    min_interval_s=1.2,
+                    jitter_s=0.45,
+                    stop_on_429=True,
                     should_stop=lambda: (
                         self._stop_event.is_set()
                         or self._snowball_stop_event.is_set()
@@ -8215,8 +8354,9 @@ class HexHelperController:
                     ),
                 )
             except Exception as exc:
-                logger.debug("Snowball Elo crawl failed: %s", exc)
-                err_msg = str(exc) or "扩展失败，请确认英雄联盟客户端已登录"
+                logger.debug("Relation snowball crawl failed: %s", exc)
+                err_msg = str(exc) or "查询失败，请确认英雄联盟客户端已登录"
+            hit_429 = bool(getattr(store, "last_rate_limited", False))
 
             def _apply() -> None:
                 self._snowball_in_flight = False
@@ -8229,8 +8369,16 @@ class HexHelperController:
                     if hasattr(lw_inner, "set_puzzle_summary"):
                         if err_msg:
                             lw_inner.set_puzzle_summary(summary, status_note=err_msg)
+                        elif hit_429:
+                            tail = f"（已保存 +{added} 局）" if added > 0 else ""
+                            lw_inner.set_puzzle_summary(
+                                summary,
+                                status_note=f"触发国服限流(429)已秒熔断停手{tail}，请稍后再试",
+                            )
                         elif added > 0:
-                            lw_inner.set_puzzle_summary(summary, status_note=f"本次新增 {added} 局，已重算隐藏分")
+                            lw_inner.set_puzzle_summary(
+                                summary, status_note=f"本次新增 {added} 局，已更新关系网与隐藏分"
+                            )
                         else:
                             lw_inner.set_puzzle_summary(summary, status_note="已完成扫描（暂无更多新对局）")
                 if added > 0 and self.sm.state not in (GameState.IN_GAME, GameState.AUGMENT_PICKING):
@@ -8240,7 +8388,9 @@ class HexHelperController:
             if not self._stop_event.is_set():
                 self.ui_invoker.invoke.emit(_apply)
 
-        threading.Thread(target=_worker, name="HexEloSnowball", daemon=True).start()
+        threading.Thread(
+            target=_worker, args=(priority_buddies,), name="HexEloSnowball", daemon=True
+        ).start()
 
     def _on_import_elo_puzzle(self, path_str: str) -> None:
         """Merge a friend's zero-PII matches.jsonl bundle into local puzzle store."""
@@ -8948,6 +9098,7 @@ class HexHelperController:
         )
         if fin_gid > 0:
             self._last_finished_game_id = fin_gid
+            self._passive_record_finished_match(fin_gid)
         if isinstance(eog_snap, dict):
             if resolved_won not in (0, 1) and int(eog_snap.get("won", -1)) in (0, 1):
                 resolved_won = int(eog_snap["won"])

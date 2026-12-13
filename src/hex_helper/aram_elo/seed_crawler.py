@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 from pathlib import Path
+import random
 import time
 from typing import Any, Mapping, Protocol, Sequence
 from urllib.parse import quote
@@ -184,6 +185,8 @@ class LcuMatchHistoryAdapter:
         preferred_lockfile: str = "",
         http_client: httpx.Client | None = None,
         min_interval_s: float = 0.25,
+        jitter_s: float = 0.0,
+        stop_on_429: bool = False,
         max_transient_retries: int = 2,
         timeout_s: float = 4.0,
     ) -> None:
@@ -191,11 +194,14 @@ class LcuMatchHistoryAdapter:
         self._injected_client = http_client
         self._client: httpx.Client | None = http_client
         self._min_interval_s = max(0.0, float(min_interval_s))
+        self._jitter_s = max(0.0, float(jitter_s))
+        self._stop_on_429 = bool(stop_on_429)
         self._max_transient_retries = max(0, int(max_transient_retries))
         self._timeout_s = max(1.0, float(timeout_s))
         self._last_req_ts: float = 0.0
         self.last_error: str = ""
         self.request_count: int = 0
+        self.rate_limited: bool = False
 
     def close(self) -> None:
         if self._client is not None and self._client is not self._injected_client:
@@ -226,16 +232,19 @@ class LcuMatchHistoryAdapter:
         return self._client
 
     def _pace(self) -> None:
-        if self._min_interval_s <= 0.0:
+        if self._min_interval_s <= 0.0 and self._jitter_s <= 0.0:
             return
         now = time.monotonic()
+        target_gap = self._min_interval_s + (random.uniform(0.0, self._jitter_s) if self._jitter_s > 0.0 else 0.0)
         elapsed = now - self._last_req_ts
-        if self._last_req_ts > 0.0 and elapsed < self._min_interval_s:
-            time.sleep(self._min_interval_s - elapsed)
+        if self._last_req_ts > 0.0 and elapsed < target_gap:
+            time.sleep(target_gap - elapsed)
         self._last_req_ts = time.monotonic()
 
     def _get_json(self, path: str) -> tuple[int, Any | None]:
-        """Execute strictly read-only HTTP GET with bounded backoff on 429/5xx and 0-retry on 403/404."""
+        """Execute strictly read-only HTTP GET with bounded backoff on 5xx, 0-retry on 403/404, and optional 429 circuit breaker."""
+        if self._stop_on_429 and self.rate_limited:
+            return 429, None
         client = self._ensure_client()
         if client is None:
             return 0, None
@@ -249,6 +258,10 @@ class LcuMatchHistoryAdapter:
                 if code == 200:
                     self.last_error = ""
                     return code, resp.json()
+                if code == 429 and self._stop_on_429:
+                    self.rate_limited = True
+                    self.last_error = "HTTP 429"
+                    return code, None
                 if code in (400, 401, 403, 404):
                     self.last_error = f"HTTP {code}"
                     return code, None
