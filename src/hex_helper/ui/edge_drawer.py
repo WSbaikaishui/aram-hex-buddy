@@ -263,6 +263,10 @@ class EdgeBuildDrawer(QWidget):
 
     COLLAPSED_W = 48
     COLLAPSED_MIN_H = 184
+    TOP_PILL_W = 152
+    TOP_PILL_H = 26
+    TOP_DOCK_X_RATIO = 0.67
+    TOP_DOCK_Y_MARGIN = 4
     EXPANDED_W = 368
     MIN_EXPANDED_W = 288
     MAX_EXPANDED_W = 860
@@ -310,6 +314,8 @@ class EdgeBuildDrawer(QWidget):
         on_toggle_build_recs: Callable[[bool], None] | None = None,
         on_request_restore_game_focus: Callable[[], None] | None = None,
         show_build_recs: bool = True,
+        dock_position: str = "side",
+        pill_click_through: bool = False,
         initial_tier: str = "a",
         initial_pos: list[int] | None = None,
         initial_size: list[int] | None = None,
@@ -348,6 +354,10 @@ class EdgeBuildDrawer(QWidget):
         self._on_request_restore_game_focus = on_request_restore_game_focus
         self._allow_screen_recording: bool = False
         self._show_build_recs: bool = bool(show_build_recs)
+        _dock_norm = str(dock_position or "side").strip().lower()
+        self._dock_position: str = "top" if _dock_norm == "top" else "side"
+        self._pill_click_through: bool = bool(pill_click_through)
+        self._top_hotkey_hint: str = "F3"
         self._recent_unrecorded_augments: list[str] = []
         self._all_augment_entries: list[tuple[str, str, str, str]] = []
         self._transmute_candidates: list[tuple[str, str, str, str]] = []
@@ -386,6 +396,10 @@ class EdgeBuildDrawer(QWidget):
             if (initial_pos and len(initial_pos) == 2)
             else None
         )
+        if self._dock_position == "top" and self._custom_pos is not None:
+            if self._infer_initial_anchor_right(self._custom_pos):
+                # Auto-migrate legacy right-edge saved coordinates to the clean top empty area
+                self._custom_pos = None
         if initial_size and len(initial_size) >= 1 and int(initial_size[0]) > 0:
             self._expanded_w: int = max(self.MIN_EXPANDED_W, min(self.MAX_EXPANDED_W, int(initial_size[0])))
             self._has_custom_w: bool = True
@@ -418,7 +432,9 @@ class EdgeBuildDrawer(QWidget):
         self._drag_offset: QPoint | None = None
         self._drag_press_global: QPoint | None = None
         self._did_drag: bool = False
-        self._anchor_right: bool = self._infer_initial_anchor_right(self._custom_pos)
+        self._anchor_right: bool = (
+            False if self._dock_position == "top" else self._infer_initial_anchor_right(self._custom_pos)
+        )
         self._expanded = False
         self._coach_online = False
         self._coach_online_label = ""
@@ -570,6 +586,31 @@ class EdgeBuildDrawer(QWidget):
         pill_lay.addWidget(self.pill_coach_dot)
         pill_lay.addWidget(self.pill_expand_btn, alignment=Qt.AlignmentFlag.AlignCenter)
         root_lay.addWidget(self.pill)
+
+        # === Ultra-slim Horizontal Top-Edge Pill (for empty top space; zero left/right misclicks!) ===
+        self.top_pill = QFrame()
+        self.top_pill.setObjectName("TopDockPill")
+        self.top_pill.setFixedSize(self.TOP_PILL_W, self.TOP_PILL_H)
+        self.top_pill.setStyleSheet(
+            "QFrame#TopDockPill { background-color: rgba(11, 17, 32, 215); "
+            "border: 1px solid rgba(45, 212, 191, 115); border-radius: 7px; }"
+        )
+        tp_lay = QHBoxLayout(self.top_pill)
+        tp_lay.setContentsMargins(8, 2, 7, 2)
+        tp_lay.setSpacing(5)
+        self.top_pill_dot = QLabel("●")
+        self.top_pill_dot.setStyleSheet("border: none; background: transparent; color: #2DD4BF; font-size: 9px;")
+        self.top_pill_lbl = QLabel("海克斯 · 待机")
+        self.top_pill_lbl.setStyleSheet("border: none; background: transparent; color: #F1F5F9; font-size: 11px; font-weight: bold;")
+        self.top_pill_key = QLabel("F3")
+        self.top_pill_key.setStyleSheet(
+            "background-color: rgba(20, 184, 166, 38); border: 1px solid rgba(45, 212, 191, 120); "
+            "border-radius: 4px; padding: 0px 4px; color: #5EEAD4; font-size: 9px; font-weight: bold;"
+        )
+        tp_lay.addWidget(self.top_pill_dot)
+        tp_lay.addWidget(self.top_pill_lbl, 1)
+        tp_lay.addWidget(self.top_pill_key)
+        root_lay.addWidget(self.top_pill)
 
         # === Expanded Adaptive Visual Decision HUD ===
         self.panel = QFrame()
@@ -1516,6 +1557,12 @@ class EdgeBuildDrawer(QWidget):
 
         root_lay.addWidget(self.panel)
         self.panel.hide()
+        if self._dock_position == "top":
+            self.pill.hide()
+            self.top_pill.show()
+        else:
+            self.top_pill.hide()
+            self.pill.show()
 
         self._edge_l = HextechEdgeHandle(
             self.panel, "l", show_notch=True, on_double_click=self.reset_default_size
@@ -2800,7 +2847,8 @@ class EdgeBuildDrawer(QWidget):
         dpr = max(1.0, float(screen.devicePixelRatio() or 1.0))
         if self._expanded and not self._has_custom_w:
             self._expanded_w = self.compute_default_expanded_width(geo.width(), geo.height(), dpr)
-        w = min(self._expanded_w, max(self.MIN_EXPANDED_W, geo.width() - 24)) if self._expanded else self.COLLAPSED_W
+        collapsed_w = self.TOP_PILL_W if self._dock_position == "top" else self.COLLAPSED_W
+        w = min(self._expanded_w, max(self.MIN_EXPANDED_W, geo.width() - 24)) if self._expanded else collapsed_w
         minimap_guard_h = int(geo.height() * 0.25)
         if self._expanded:
             target_scale = self._compute_scale_for_rect(w, self._custom_h)
@@ -2823,6 +2871,11 @@ class EdgeBuildDrawer(QWidget):
                 h = auto_h
             if self.panel.height() != h or self.panel.minimumHeight() != h or self.panel.maximumHeight() != h:
                 self.panel.setFixedHeight(h)
+        elif self._dock_position == "top":
+            w = self.TOP_PILL_W
+            h = self.TOP_PILL_H
+            if self.top_pill.width() != w or self.top_pill.height() != h:
+                self.top_pill.setFixedSize(w, h)
         else:
             if self.pill.width() != w:
                 self.pill.setFixedWidth(w)
@@ -2840,7 +2893,15 @@ class EdgeBuildDrawer(QWidget):
             if self.pill.height() != h or self.pill.minimumHeight() != h or self.pill.maximumHeight() != h:
                 self.pill.setFixedHeight(h)
 
-        if self._custom_pos is not None and not self._anchor_right:
+        if self._dock_position == "top" and self._custom_pos is None:
+            top_x = geo.left() + int(geo.width() * self.TOP_DOCK_X_RATIO)
+            x = max(geo.left() + 12, min(geo.right() - w - 12, top_x))
+            if self._expanded:
+                bottom_limit = geo.bottom() - minimap_guard_h - 8 if self._custom_h is None else geo.bottom() - 16
+                y = min(max(geo.top() + self.TOP_PILL_H + 8, geo.top() + 34), max(geo.top() + 12, bottom_limit - h))
+            else:
+                y = geo.top() + self.TOP_DOCK_Y_MARGIN
+        elif self._custom_pos is not None and not self._anchor_right:
             x = max(geo.left(), min(geo.right() - w + 1, self._custom_pos.x()))
             y = max(geo.top(), min(geo.bottom() - h + 1, self._custom_pos.y()))
         else:
@@ -2875,10 +2936,77 @@ class EdgeBuildDrawer(QWidget):
             self._on_closed_by_user()
         self.hide()
 
+    def _effective_click_through(self) -> bool:
+        return bool(self._pill_click_through and not self._expanded)
+
+    def _sync_top_pill_text(self) -> None:
+        if not hasattr(self, "top_pill_lbl") or self.top_pill_lbl is None:
+            return
+        hero = (self.pill_hero_lbl.text() or "").strip()
+        gold = (self.pill_gold_lbl.text() or "").strip()
+        if hero and hero != "海" and gold and gold != "待机":
+            txt = f"{hero} · {gold}"
+        elif gold and gold != "待机":
+            txt = f"海克斯 · {gold}"
+        else:
+            txt = "海克斯 · 待机"
+        self.top_pill_lbl.setText(txt[:14])
+
+    def set_dock_position(self, pos: str) -> None:
+        norm = "top" if str(pos or "side").strip().lower() == "top" else "side"
+        if self._dock_position == norm:
+            return
+        self._dock_position = norm
+        self._custom_pos = None
+        self._anchor_right = (norm != "top")
+        if not self._expanded:
+            if norm == "top":
+                self.pill.hide()
+                self.top_pill.show()
+            else:
+                self.top_pill.hide()
+                self.pill.show()
+        self._reposition_right_edge()
+        if self.isVisible():
+            show_no_activate(
+                self,
+                click_through=self._effective_click_through(),
+                exclude_from_capture=not self._allow_screen_recording,
+            )
+
+    def set_pill_click_through(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._pill_click_through == flag:
+            return
+        self._pill_click_through = flag
+        if self.isVisible():
+            show_no_activate(
+                self,
+                click_through=self._effective_click_through(),
+                exclude_from_capture=not self._allow_screen_recording,
+            )
+
+    def reset_to_top_dock(self) -> None:
+        self._gesture_start_norm_rect = self._capture_norm_rect()[0]
+        self._dock_position = "top"
+        self._custom_pos = None
+        self._anchor_right = False
+        if not self._expanded:
+            self.pill.hide()
+            self.top_pill.show()
+        self._reposition_right_edge()
+        if self._on_pos_changed:
+            self._on_pos_changed([self.x(), self.y()])
+        self._emit_geometry_changed("reset_top")
+
     def reset_to_right_edge(self) -> None:
         self._gesture_start_norm_rect = self._capture_norm_rect()[0]
+        self._dock_position = "side"
         self._custom_pos = None
         self._anchor_right = True
+        if not self._expanded:
+            self.top_pill.hide()
+            self.pill.show()
         self._reposition_right_edge()
         if self._on_pos_changed:
             self._on_pos_changed([self.x(), self.y()])
@@ -2901,12 +3029,17 @@ class EdgeBuildDrawer(QWidget):
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.RightButton:
+            if self._pill_click_through and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                event.ignore()
+                return
             menu = QMenu(self)
             menu.setStyleSheet(HEXTECH_MENU_QSS)
             a_toggle = QAction("收起成小条" if self._expanded else "展开抽屉", menu)
             a_toggle.triggered.connect(self._user_toggle_expanded)
             a_reset_size = QAction("恢复默认尺寸（适配屏幕）", menu)
             a_reset_size.triggered.connect(self.reset_default_size)
+            a_reset_top = QAction("停靠到顶部空白区", menu)
+            a_reset_top.triggered.connect(self.reset_to_top_dock)
             a_reset = QAction("复位到屏幕右侧", menu)
             a_reset.triggered.connect(self.reset_to_right_edge)
             a_build_recs = QAction("显示装备推荐", menu)
@@ -2921,6 +3054,7 @@ class EdgeBuildDrawer(QWidget):
             a_hide.triggered.connect(self._close_by_user)
             menu.addAction(a_toggle)
             menu.addAction(a_reset_size)
+            menu.addAction(a_reset_top)
             menu.addAction(a_reset)
             menu.addSeparator()
             menu.addAction(a_build_recs)
@@ -2996,7 +3130,7 @@ class EdgeBuildDrawer(QWidget):
 
     def _apply_anti_strand_on_collapse(self, *, was_expanded: bool, prev_right: int) -> None:
         """Prevent the 48px pill from stranding in mid-screen when collapsing while un-anchored."""
-        if not was_expanded or self._anchor_right:
+        if not was_expanded or self._anchor_right or self._dock_position == "top":
             return
         screen = QGuiApplication.screenAt(self.frameGeometry().center()) or self._active_screen()
         if screen is None:
@@ -3028,6 +3162,7 @@ class EdgeBuildDrawer(QWidget):
             self.setUpdatesEnabled(False)
             try:
                 self.pill.hide()
+                self.top_pill.hide()
                 self._reposition_right_edge()
                 self.panel.show()
                 self._reposition_right_edge()
@@ -3038,14 +3173,20 @@ class EdgeBuildDrawer(QWidget):
             self.setUpdatesEnabled(False)
             try:
                 self.panel.hide()
-                self.pill.show()
+                if self._dock_position == "top":
+                    self.pill.hide()
+                    self._sync_top_pill_text()
+                    self.top_pill.show()
+                else:
+                    self.top_pill.hide()
+                    self.pill.show()
                 self._reposition_right_edge()
             finally:
                 self.setUpdatesEnabled(True)
         if was_visible:
             show_no_activate(
                 self,
-                click_through=False,
+                click_through=self._effective_click_through(),
                 exclude_from_capture=not self._allow_screen_recording,
             )
         if self._expanded:
@@ -3083,12 +3224,17 @@ class EdgeBuildDrawer(QWidget):
             parts.append(f"{k_sidebars} 双侧栏同步")
         parts.append("按住拖动位置 · 点 × 隐藏 · 右键更多选项")
         self.pill.setToolTip(" · ".join(parts))
+        if hasattr(self, "top_pill_key") and self.top_pill_key is not None:
+            self._top_hotkey_hint = k_drawer or "F3"
+            self.top_pill_key.setText(self._top_hotkey_hint)
 
     def show_overlay(self) -> None:
+        if not self._expanded and self._dock_position == "top":
+            self._sync_top_pill_text()
         self._reposition_right_edge()
         show_no_activate(
             self,
-            click_through=False,
+            click_through=self._effective_click_through(),
             exclude_from_capture=not self._allow_screen_recording,
         )
         if self._expanded and self._pending_auto_unseal:
@@ -4952,6 +5098,7 @@ class EdgeBuildDrawer(QWidget):
                 self.pill_gold_lbl.setText("海克斯")
             if self.pill_gold_lbl.styleSheet() != p_qss:
                 self.pill_gold_lbl.setStyleSheet(p_qss)
+            self._sync_top_pill_text()
             self.pill_item_ring.setToolTip("装备推荐已隐藏（展开点「出装:关」或右键可重开）")
             self._render_coach_summary_text(self._coach_advice, coach_tip_chars=18, coach_sum_chars=24)
             return
@@ -5464,6 +5611,7 @@ class EdgeBuildDrawer(QWidget):
                 self.pill_gold_lbl.setText("待机")
             if self.pill_gold_lbl.styleSheet() != p_qss:
                 self.pill_gold_lbl.setStyleSheet(p_qss)
+        self._sync_top_pill_text()
 
         # Build Visual Icon Roadmap: show ALL owned complete items (+ Tier-2 boots at 5+1 full build!)
         steps_visual: list[tuple[str, str, str]] = []

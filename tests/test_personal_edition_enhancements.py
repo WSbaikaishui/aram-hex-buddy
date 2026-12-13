@@ -1110,3 +1110,454 @@ def test_lookup_window_hidden_mmr_tab_and_settings_layout_940x610() -> None:
     finally:
         lw.close()
         app.processEvents()
+
+
+def test_lobby_scout_performance_eval_tiers_tags_and_champ_select_allies() -> None:
+    from hex_helper.game.lobby_scout import (
+        scout_champ_select_allies_readonly,
+        scout_lobby_readonly,
+    )
+
+    class _FakeEvalLcu:
+        def get_current_summoner(self):
+            return {"puuid": "p_god"}
+
+        def get_champ_select_session(self):
+            return {
+                "myTeam": [
+                    {"puuid": "p_god", "summonerName": "通天代玩家", "championId": 134},
+                    {"summonerId": 999, "championId": 111},
+                ]
+            }
+
+        def get_summoner_by_id(self, sid: int):
+            if sid == 999:
+                return {"puuid": "p_tilt", "gameName": "红温队友"}
+            return None
+
+        def get_gameflow_session(self):
+            return {
+                "gameData": {
+                    "teamOne": [
+                        {"puuid": "p_god", "summonerName": "通天代玩家", "championId": 134},
+                        {"puuid": "p_tilt", "summonerName": "红温队友", "championId": 111},
+                    ],
+                    "teamTwo": [
+                        {"puuid": "e_tank", "summonerName": "敌方前排", "championId": 53},
+                    ],
+                }
+            }
+
+        def get_ranked_stats(self, puuid: str):
+            if puuid == "p_god":
+                return {"queueMap": {"RANKED_SOLO_5x5": {"tier": "MASTER", "division": "I"}}}
+            return {"queueMap": {"RANKED_SOLO_5x5": {"tier": "GOLD", "division": "III"}}}
+
+        def get_match_history(self, puuid: str, count: int = 15):
+            if puuid == "p_god":
+                return [
+                    {
+                        "gameId": 9100 + i,
+                        "queueId": 2400,
+                        "gameDuration": 1200,
+                        "gameCreation": 1_797_000_000_000 - i * 1_800_000,
+                        "participants": [
+                            {
+                                "championId": 134,
+                                "stats": {
+                                    "win": True,
+                                    "kills": 20,
+                                    "deaths": 4,
+                                    "assists": 22,
+                                    "totalDamageDealtToChampions": 95000,
+                                    "goldEarned": 22000,
+                                    "pentaKills": 1 if i == 0 else 0,
+                                },
+                            }
+                        ],
+                    }
+                    for i in range(6)
+                ]
+            if puuid == "p_tilt":
+                return [
+                    {
+                        "gameId": 9200 + i,
+                        "queueId": 2400,
+                        "gameDuration": 1200,
+                        "gameCreation": 1_797_000_000_000 - i * 1_800_000,
+                        "participants": [
+                            {
+                                "championId": 111,
+                                "stats": {
+                                    "win": False,
+                                    "kills": 2,
+                                    "deaths": 14,
+                                    "assists": 5,
+                                    "totalDamageDealtToChampions": 12000,
+                                    "goldEarned": 15000,
+                                },
+                            }
+                        ],
+                    }
+                    for i in range(6)
+                ]
+            return [
+                {
+                    "gameId": 9300 + i,
+                    "queueId": 2400,
+                    "gameDuration": 1200,
+                    "gameCreation": 1_797_000_000_000 - i * 1_800_000,
+                    "participants": [
+                        {
+                            "championId": 53,
+                            "stats": {
+                                "win": i % 2 == 0,
+                                "kills": 5,
+                                "deaths": 7,
+                                "assists": 24,
+                                "totalDamageDealtToChampions": 22000,
+                                "totalDamageTaken": 58000,
+                                "damageSelfMitigated": 55000,
+                                "goldEarned": 17000,
+                            },
+                        }
+                    ],
+                }
+                for i in range(6)
+            ]
+
+    lcu = _FakeEvalLcu()
+    cs_snap = scout_champ_select_allies_readonly(lcu, store=None, pace_s=0.0)  # type: ignore[arg-type]
+    assert cs_snap is not None
+    assert len(cs_snap.my_team) == 2
+    assert len(cs_snap.enemy_team) == 0
+
+    god = next(c for c in cs_snap.my_team if c.puuid == "p_god")
+    tilt = next(c for c in cs_snap.my_team if c.puuid == "p_tilt")
+    assert god.eval_tier == "通天代"
+    assert god.perf_score >= 158
+    assert "绝活" in god.eval_tags
+    assert "五杀狂魔" in god.eval_tags
+    assert god.avg_dpm >= 4500
+
+    assert tilt.eval_tier in ("牛马", "下等马")
+    assert tilt.perf_score < 85
+    assert "红温警告" in tilt.eval_tags
+
+    full = scout_lobby_readonly(lcu, store=None, pace_s=0.0)  # type: ignore[arg-type]
+    assert full is not None
+    tank = next(c for c in full.enemy_team if c.puuid == "e_tank")
+    assert "铁血前排" in tank.eval_tags
+    assert tank.eval_tier in ("中等马", "上等马")
+
+
+def test_app_loading_scout_caches_and_reuses_snapshot_on_match_start() -> None:
+    import time as _t
+    from hex_helper.app import HexHelperController
+    from hex_helper.config import AppConfig
+    from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
+
+    ctl = HexHelperController.__new__(HexHelperController)
+    ctl.cfg = AppConfig()
+    ctl._lobby_scout_match_key = ""
+    ctl._lobby_scout = None
+    ctl._lobby_scout_in_flight = False
+    ready_calls: list[tuple[str, LobbyScoutSnapshot | None]] = []
+    ctl._on_lobby_scout_ready = lambda mk, s: ready_calls.append((mk, s))
+
+    cached_snap = LobbyScoutSnapshot(
+        my_team=(PlayerScoutCard("a1", "我方", "120", "战争之影", "ORDER", 2400, "翡翠一", 0.6, 10, 3.5, "", "", False),),
+        enemy_team=(PlayerScoutCard("e1", "敌方", "134", "暗黑元首", "CHAOS", 2600, "钻四", 0.6, 10, 4.0, "", "", False),),
+        mvp_card=None,
+        mvp_lead_gap=0,
+        top_enemy_card=None,
+        premade_notes=(),
+        degraded_count=0,
+    )
+    ctl._pregame_lobby_scout = (_t.monotonic(), cached_snap)
+    ctl._make_lobby_scout_lcu = lambda: (_ for _ in ()).throw(AssertionError("Should reuse cached loading scout!"))
+
+    ctl._maybe_start_lobby_scout("match-123")
+    assert len(ready_calls) == 1
+    assert ready_calls[0] == ("match-123", cached_snap)
+    assert ctl._pregame_lobby_scout is None
+
+
+def test_top_dock_and_collapsed_click_through_for_edge_and_combo_overlays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from hex_helper.config import AppConfig
+    from hex_helper.ui import augment_combo_overlay as combo_mod
+    from hex_helper.ui import edge_drawer as drawer_mod
+    from hex_helper.ui.augment_combo_overlay import AugmentComboOverlay
+    from hex_helper.ui.edge_drawer import EdgeBuildDrawer
+
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig()
+    assert cfg.drawer_dock_position == "top"
+    assert cfg.edge_pill_click_through is True
+
+    drawer_shows: list[bool] = []
+    combo_shows: list[bool] = []
+    monkeypatch.setattr(
+        drawer_mod,
+        "show_no_activate",
+        lambda w, click_through=False, **_kw: (drawer_shows.append(bool(click_through)), w.show()),
+    )
+    monkeypatch.setattr(
+        combo_mod,
+        "show_no_activate",
+        lambda w, click_through=False, **_kw: (combo_shows.append(bool(click_through)), w.show()),
+    )
+
+    drawer = EdgeBuildDrawer(dock_position="top", pill_click_through=True)
+    combo = AugmentComboOverlay(dock_position="top", pill_click_through=True)
+    try:
+        drawer.show_overlay()
+        combo.show_overlay()
+        app.processEvents()
+
+        # Both collapsed top pills sit near y=4 in top empty zones and use click_through=True
+        assert drawer.width() == EdgeBuildDrawer.TOP_PILL_W
+        assert drawer.height() == EdgeBuildDrawer.TOP_PILL_H
+        assert drawer.y() <= 16
+        assert drawer_shows[-1] is True
+
+        assert combo.width() == AugmentComboOverlay.TOP_PILL_W
+        assert combo.height() == AugmentComboOverlay.TOP_PILL_H
+        assert combo.y() <= 16
+        assert combo_shows[-1] is True
+
+        # Expanding disables click_through so user can interact; collapsing restores click_through=True
+        drawer.set_expanded(True)
+        app.processEvents()
+        assert drawer_shows[-1] is False
+        assert drawer.y() >= EdgeBuildDrawer.TOP_PILL_H
+
+        drawer.set_expanded(False)
+        app.processEvents()
+        assert drawer_shows[-1] is True
+        assert drawer.width() == EdgeBuildDrawer.TOP_PILL_W
+
+        combo.set_expanded(True)
+        app.processEvents()
+        assert combo_shows[-1] is False
+        combo.set_expanded(False)
+        app.processEvents()
+        assert combo_shows[-1] is True
+    finally:
+        drawer.close()
+        combo.close()
+        app.processEvents()
+
+
+def test_local_elo_puzzle_snowball_cracks_hidden_history_and_merges_friend_bundle(tmp_path: Path) -> None:
+    from hex_helper.aram_elo.local_puzzle_store import LocalEloPuzzleStore
+    from hex_helper.game.lobby_scout import scout_lobby_readonly
+
+    puuids_team1 = ["puuid_me", "puuid_hidden", "puuid_a3", "puuid_a4", "puuid_a5"]
+    puuids_team2 = ["puuid_public", "puuid_e2", "puuid_e3", "puuid_e4", "puuid_e5"]
+
+    def _make_game(gid: int, t1_win: bool) -> dict:
+        idents = []
+        parts = []
+        for idx, p in enumerate(puuids_team1 + puuids_team2, start=1):
+            tid = 100 if idx <= 5 else 200
+            won = t1_win if tid == 100 else (not t1_win)
+            idents.append({"participantId": idx, "player": {"puuid": p, "gameName": f"P{idx}"}})
+            parts.append(
+                {
+                    "participantId": idx,
+                    "teamId": tid,
+                    "championId": 100 + idx,
+                    "stats": {
+                        "win": won,
+                        "kills": 10 if won else 4,
+                        "deaths": 4 if won else 9,
+                        "assists": 14,
+                        "totalDamageDealtToChampions": 32000,
+                        "goldEarned": 13000,
+                    },
+                }
+            )
+        return {
+            "gameId": gid,
+            "platformId": "HN1",
+            "queueId": 2400,
+            "gameMode": "KIWI",
+            "gameVersion": "26.24.1",
+            "gameDuration": 900,
+            "gameCreation": 1_760_000_000_000 + gid * 1000,
+            "participantIdentities": idents,
+            "participants": parts,
+        }
+
+    games_by_id = {
+        7001: _make_game(7001, True),
+        7002: _make_game(7002, True),
+        7003: _make_game(7003, False),
+    }
+
+    class _FakeSource:
+        def resolve_riot_id(self, game_name: str, tag_line: str):
+            return None
+
+        def fetch_player_matches(self, puuid: str, *, beg_index: int = 0, end_index: int = 19):
+            if puuid == "puuid_hidden":
+                return []  # Hidden history!
+            return list(games_by_id.values())
+
+        def fetch_game_detail(self, game_id: int):
+            return games_by_id.get(game_id)
+
+        def fetch_game_timeline(self, game_id: int):
+            return None
+
+    store_a = LocalEloPuzzleStore(base_dir=tmp_path / "store_a", min_games_for_lookup=2)
+    added, summary = store_a.run_snowball_crawl(
+        source_override=_FakeSource(),
+        seed_puuid_override="puuid_me",
+        max_players=15,
+        max_matches=10,
+        max_depth=2,
+    )
+    assert added == 3
+    assert summary.matches_count == 3
+    assert summary.rated_players == 10
+
+    # Zero-PII check: raw PUUID strings must never be written to disk
+    raw_matches_txt = store_a.matches_path.read_text(encoding="utf-8")
+    raw_ratings_txt = store_a.ratings_path.read_text(encoding="utf-8")
+    assert "puuid_hidden" not in raw_matches_txt
+    assert "puuid_hidden" not in raw_ratings_txt
+    assert "puuid_me" not in raw_matches_txt
+
+    # Export and merge into a friend's store cleanly (idempotent dedup)
+    bundle = tmp_path / "friend_share.jsonl"
+    assert store_a.export_matches_jsonl(bundle) == 3
+    store_b = LocalEloPuzzleStore(base_dir=tmp_path / "store_b", min_games_for_lookup=2)
+    merged_first, sum_b = store_b.merge_matches_jsonl(bundle)
+    assert merged_first == 3
+    assert sum_b.matches_count == 3
+    merged_second, _ = store_b.merge_matches_jsonl(bundle)
+    assert merged_second == 0
+
+    # LobbyScout cracks puuid_hidden using friend-merged puzzle store while keeping public high-elo player intact
+    public_hist = [_make_game(8000 + i, True) for i in range(5)]
+
+    class _FakeLcu:
+        def get_gameflow_session(self):
+            return {
+                "gameData": {
+                    "teamOne": [
+                        {"puuid": "puuid_me", "summonerName": "Me", "championId": 101},
+                        {"puuid": "puuid_hidden", "summonerName": "ShadowPlayer", "championId": 102},
+                    ],
+                    "teamTwo": [
+                        {"puuid": "puuid_public", "summonerName": "PublicMaster", "championId": 106},
+                    ],
+                }
+            }
+
+        def get_ranked_stats(self, puuid: str):
+            if puuid == "puuid_public":
+                return {"queueMap": {"RANKED_SOLO_5x5": {"tier": "MASTER", "division": "I", "leaguePoints": 200}}}
+            return {}
+
+        def get_match_history(self, puuid: str, count: int = 15):
+            if puuid == "puuid_hidden":
+                return []  # Hidden history!
+            return public_hist
+
+    snap = scout_lobby_readonly(
+        _FakeLcu(),
+        None,
+        my_puuid="puuid_me",
+        pace_s=0.0,
+        elo_lookup=store_b.to_elo_lookup(),
+    )
+    assert snap is not None
+    hidden_card = next(c for c in snap.my_team if c.puuid == "puuid_hidden")
+    public_card = snap.enemy_team[0]
+
+    assert hidden_card.hidden_history is True
+    assert hidden_card.is_unrated is False
+    assert hidden_card.hex_rating >= 1800
+    assert hidden_card.aram_games == 3
+    assert any(t.startswith("拼图3场") for t in hidden_card.eval_tags)
+    assert hidden_card.eval_tier != ""
+
+    # Public Master player with 5 visible games must NOT be downgraded to small-sample puzzle score (~2000)
+    assert public_card.hex_rating >= 2900
+    assert not any(t.startswith("拼图") for t in public_card.eval_tags)
+
+
+def test_lookup_window_puzzle_toolbar_updates_and_renders_cracked_tag() -> None:
+    from PySide6.QtWidgets import QApplication, QLabel
+    from hex_helper.aram_elo.local_puzzle_store import LocalPuzzleSummary
+    from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
+    from hex_helper.ui.lookup_window import LookupWindow
+
+    app = QApplication.instance() or QApplication([])
+    toggled: list[str] = []
+    lw = LookupWindow(
+        AppConfig(),
+        on_toggle_snowball_crawl=lambda: toggled.append("snowball"),
+    )
+    try:
+        lw.set_puzzle_summary(
+            LocalPuzzleSummary(matches_count=42, players_total=168, rated_players=95),
+            status_note="本次新增 12 局",
+        )
+        assert "42 局" in lw.scout_puzzle_lbl.text()
+        assert "95 人已出分" in lw.scout_puzzle_lbl.text()
+        assert "本次新增 12 局" in lw.scout_puzzle_lbl.text()
+
+        lw.set_puzzle_crawling(True, "滚雪球扩展中...")
+        assert lw.scout_snowball_btn.text() == "停止扩展"
+        assert "滚雪球扩展中" in lw.scout_puzzle_lbl.text()
+        lw.set_puzzle_crawling(False)
+        assert lw.scout_snowball_btn.text() == "滚雪球扩展"
+
+        lw.scout_snowball_btn.click()
+        assert toggled == ["snowball"]
+
+        cracked = PlayerScoutCard(
+            puuid="p_hid",
+            summoner_name="藏分高手",
+            champion_id="238",
+            champion_name="影流之主",
+            team="CHAOS",
+            hex_rating=2420,
+            rank_label="未定级",
+            aram_wr=0.67,
+            aram_games=3,
+            kda=0.0,
+            streak_tag="",
+            premade_group="",
+            hidden_history=True,
+            is_unrated=False,
+            eval_tier="上等马",
+            eval_tags=("拼图3场",),
+        )
+        snap = LobbyScoutSnapshot(
+            my_team=(),
+            enemy_team=(cracked,),
+            mvp_card=cracked,
+            mvp_lead_gap=0,
+            top_enemy_card=cracked,
+            premade_notes=(),
+            degraded_count=1,
+        )
+        lw.set_lobby_scout(snap, source="live")
+        app.processEvents()
+        labels = [lbl.text() for lbl in lw.scout_container.findChildren(QLabel)]
+        assert any("已破隐藏" in t for t in labels)
+        assert any("拼图3场" in t for t in labels)
+        assert not any("KDA 0.0" in t for t in labels)
+    finally:
+        lw.close()
+        lw.deleteLater()
+        app.processEvents()

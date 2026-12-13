@@ -112,6 +112,11 @@ class PlayerScoutCard:
     is_mvp_carry: bool = False
     is_unrated: bool = False
     rank_prior: int = 0
+    perf_score: int = 0
+    eval_tier: str = ""
+    eval_tags: tuple[str, ...] = ()
+    avg_dpm: int = 0
+    dmg_gold_ratio: float = 0.0
 
 
 def _is_rated_card(card: PlayerScoutCard) -> bool:
@@ -304,17 +309,14 @@ def _order_games_newest_first(games: list[dict[str, Any]]) -> list[dict[str, Any
     return list(games)
 
 
-def _extract_player_stats(game: dict[str, Any], puuid: str) -> dict[str, Any] | None:
+def _extract_player_participant(game: dict[str, Any], puuid: str) -> dict[str, Any] | None:
     participants = game.get("participants")
     if not isinstance(participants, list) or not participants:
         return None
 
     if len(participants) == 1:
         first = participants[0]
-        if isinstance(first, dict):
-            stats = first.get("stats")
-            return stats if isinstance(stats, dict) else None
-        return None
+        return first if isinstance(first, dict) else None
 
     target_pid: int | None = None
     identities = game.get("participantIdentities")
@@ -333,12 +335,18 @@ def _extract_player_stats(game: dict[str, Any], puuid: str) -> dict[str, Any] | 
         if not isinstance(part, dict):
             continue
         if target_pid is not None and part.get("participantId") == target_pid:
-            stats = part.get("stats")
-            return stats if isinstance(stats, dict) else None
+            return part
         if puuid and str(part.get("puuid") or "").strip() == puuid:
-            stats = part.get("stats")
-            return stats if isinstance(stats, dict) else None
+            return part
     return None
+
+
+def _extract_player_stats(game: dict[str, Any], puuid: str) -> dict[str, Any] | None:
+    part = _extract_player_participant(game, puuid)
+    if not isinstance(part, dict):
+        return None
+    stats = part.get("stats")
+    return stats if isinstance(stats, dict) else None
 
 
 def _analyze_match_history(
@@ -397,6 +405,211 @@ def _analyze_match_history(
         streak_tag = f"{streak}连胜" if first_outcome else f"{streak}连败"
 
     return aram_wr, aram_games, kda, streak_tag, game_ids
+
+
+def _map_eval_tier(perf_score: int, hex_rating: int, aram_wr: float, aram_games: int) -> str:
+    """Map composite Mayhem performance score to community horse-tier label (hh-lol-prophet / LeagueAkari style)."""
+    if aram_games <= 0 or perf_score <= 0:
+        return ""
+    if perf_score >= 158 or (hex_rating >= 3200 and aram_wr >= 0.65 and perf_score >= 142):
+        return "通天代"
+    if perf_score >= 136 or (hex_rating >= 2850 and perf_score >= 126):
+        return "小代"
+    if perf_score >= 116:
+        return "上等马"
+    if perf_score >= 98:
+        return "中等马"
+    if perf_score >= 82:
+        return "下等马"
+    return "牛马"
+
+
+def _compute_player_evaluation(
+    games: list[dict[str, Any]],
+    puuid: str,
+    *,
+    current_champ_id: str = "",
+    hex_rating: int = 0,
+    aram_wr: float = 0.0,
+    aram_games: int = 0,
+    streak_tag: str = "",
+) -> tuple[int, str, tuple[str, ...], int, float]:
+    """Compute multi-dimensional ARAM: Mayhem performance score, horse tier, and playstyle tags.
+
+    Combines recency-weighted win/KDA/damage-per-gold/tank-heal contribution and multi-kill spikes
+    directly from read-only LCU match history (zero extra HTTP calls).
+    """
+    if not games or aram_games <= 0:
+        return 0, "", (), 0, 0.0
+
+    ordered = _order_games_newest_first(games)
+    now_ms = int(time.time() * 1000)
+    valid_ts = [_safe_int(g.get("gameCreation"), 0) for g in ordered if _safe_int(g.get("gameCreation"), 0) > 0]
+    ref_ts = now_ms
+    if valid_ts and abs(now_ms - max(valid_ts)) > 7 * 86400 * 1000:
+        ref_ts = max(valid_ts)
+
+    weighted_score_sum = 0.0
+    weight_sum = 0.0
+    total_dmg = 0
+    total_gold = 0
+    total_dur_min = 0.0
+    total_taken_mit = 0
+    total_heal = 0
+    total_deaths = 0
+    dmg_games = 0
+    dur_games = 0
+    penta_total = 0
+    quadra_total = 0
+    champ_games = 0
+    champ_wins = 0
+    counted = 0
+
+    for idx_g, game in enumerate(ordered):
+        qid_int = _safe_int(game.get("queueId"), 0)
+        if qid_int == 450:
+            continue
+        mode_str = str(game.get("gameMode") or "").strip().upper()
+        if qid_int not in ARAM_SCOUT_QUEUE_IDS and mode_str not in ARAM_SCOUT_GAME_MODES:
+            continue
+
+        part = _extract_player_participant(game, puuid)
+        if not isinstance(part, dict):
+            continue
+        stats = part.get("stats")
+        if not isinstance(stats, dict) or "win" not in stats:
+            continue
+
+        counted += 1
+        won = bool(stats.get("win"))
+        k = max(0, _safe_int(stats.get("kills"), 0))
+        d = max(0, _safe_int(stats.get("deaths"), 0))
+        a = max(0, _safe_int(stats.get("assists"), 0))
+        g_kda = (k + a) / max(1, d)
+        total_deaths += d
+
+        p_cid = str(_safe_int(part.get("championId"), 0) or "")
+        if current_champ_id and p_cid == current_champ_id:
+            champ_games += 1
+            if won:
+                champ_wins += 1
+
+        dmg = max(0, _safe_int(stats.get("totalDamageDealtToChampions"), 0))
+        gold = max(0, _safe_int(stats.get("goldEarned"), 0))
+        taken = max(0, _safe_int(stats.get("totalDamageTaken"), 0))
+        mitigated = max(0, _safe_int(stats.get("damageSelfMitigated"), 0))
+        heal = max(0, _safe_int(stats.get("totalHeal"), 0))
+        dur_s = max(0, _safe_int(game.get("gameDuration"), 0))
+        if dur_s > 86400:
+            dur_s //= 1000
+        dur_min = dur_s / 60.0 if dur_s >= 180 else 0.0
+
+        p_penta = max(0, _safe_int(stats.get("pentaKills"), 0))
+        p_quadra = max(0, _safe_int(stats.get("quadraKills"), 0))
+        p_triple = max(0, _safe_int(stats.get("tripleKills"), 0))
+        penta_total += p_penta
+        quadra_total += p_quadra
+
+        # Per-game composite score centered at 100
+        g_score = 100.0
+        g_score += 13.0 if won else -11.0
+        g_score += max(-22.0, min(36.0, (g_kda - 2.75) * 11.5))
+
+        if dmg > 0 and gold > 0:
+            dmg_games += 1
+            total_dmg += dmg
+            total_gold += gold
+            ratio = dmg / max(1.0, float(gold))
+            frontline_or_support = (taken + mitigated) >= 55000 or heal >= 18000
+            if ratio >= 2.2:
+                g_score += min(24.0, (ratio - 2.2) * 12.0)
+            elif ratio < 1.5 and not frontline_or_support:
+                g_score -= min(14.0, (1.5 - ratio) * 18.0)
+
+        if dur_min > 0.0:
+            dur_games += 1
+            total_dur_min += dur_min
+            total_taken_mit += taken + mitigated
+            total_heal += heal
+            tank_pm = (taken + mitigated) / dur_min
+            heal_pm = heal / dur_min
+            if tank_pm >= 4200.0:
+                g_score += min(10.0, (tank_pm - 4200.0) / 500.0)
+            if heal_pm >= 1100.0:
+                g_score += min(10.0, (heal_pm - 1100.0) / 250.0)
+
+        if p_penta > 0:
+            g_score += 16.0
+        elif p_quadra > 0:
+            g_score += 9.0
+        elif p_triple > 0:
+            g_score += 4.0
+        if k >= 18:
+            g_score += 5.0
+        if d >= 14:
+            g_score -= 5.0
+
+        # Recency decay weighting (recent 5h carries stronger weight like hh-lol-prophet)
+        ts = _safe_int(game.get("gameCreation"), 0)
+        if ts > 0 and ref_ts >= ts:
+            age_h = (ref_ts - ts) / 3_600_000.0
+            w = 1.35 if age_h <= 5.0 else (1.15 if age_h <= 24.0 else 1.0)
+        else:
+            w = 1.25 if idx_g < 3 else 1.0
+
+        weighted_score_sum += g_score * w
+        weight_sum += w
+
+    if counted <= 0 or weight_sum <= 0.0:
+        return 0, "", (), 0, 0.0
+
+    # Shrink lightly toward 100 when sample size < 5 so 1-2 fluke games don't over-label
+    raw_perf = weighted_score_sum / weight_sum
+    conf = min(1.0, counted / 5.0)
+    shrunk_perf = 100.0 + (raw_perf - 100.0) * conf
+    perf_score = int(round(max(55.0, min(200.0, shrunk_perf))))
+
+    avg_dpm = int(round(total_dmg / total_dur_min)) if (dur_games > 0 and total_dur_min > 0.0 and total_dmg > 0) else 0
+    dmg_gold_ratio = round(total_dmg / max(1, total_gold), 2) if (dmg_games > 0 and total_gold > 0) else 0.0
+    avg_deaths = total_deaths / max(1, counted)
+    avg_tank_pm = (total_taken_mit / total_dur_min) if (dur_games > 0 and total_dur_min > 0.0) else 0.0
+    avg_heal_pm = (total_heal / total_dur_min) if (dur_games > 0 and total_dur_min > 0.0) else 0.0
+
+    eval_tier = _map_eval_tier(perf_score, hex_rating, aram_wr, counted)
+
+    tags: list[str] = []
+    if champ_games >= 3 or (champ_games >= 2 and (champ_wins / champ_games) >= 0.60):
+        tags.append("绝活")
+    if penta_total >= 1:
+        tags.append("五杀狂魔")
+    elif quadra_total >= 2:
+        tags.append("多杀收割")
+    if "连败" in streak_tag:
+        try:
+            streak_n = int(streak_tag.replace("连败", ""))
+        except ValueError:
+            streak_n = 0
+        if streak_n >= 4:
+            tags.append("红温警告")
+    elif "连胜" in streak_tag:
+        try:
+            streak_n = int(streak_tag.replace("连胜", ""))
+        except ValueError:
+            streak_n = 0
+        if streak_n >= 4:
+            tags.append("手感火热")
+    if avg_dpm >= 2600 and dmg_gold_ratio >= 2.6:
+        tags.append("火力全开")
+    elif avg_heal_pm >= 1200.0:
+        tags.append("高能奶盾")
+    elif avg_tank_pm >= 4400.0:
+        tags.append("铁血前排")
+    if avg_deaths >= 12.5 and counted >= 3:
+        tags.append("敢死队")
+    elif dmg_games >= 3 and dmg_gold_ratio < 1.35 and avg_tank_pm < 3200.0 and avg_heal_pm < 700.0 and aram_wr < 0.45:
+        tags.append("输出低迷")
+
+    return perf_score, eval_tier, tuple(tags[:2]), avg_dpm, dmg_gold_ratio
 
 
 def _estimate_hex_rating(base_rating: int, aram_wr: float, aram_games: int, kda: float) -> int:
@@ -525,13 +738,16 @@ def _assign_team_premades(
 def _lookup_elo_entry(
     elo_lookup: dict[str, dict[str, Any]] | None,
     puuid: str,
-) -> tuple[bool, int]:
-    """Resolve optional pre-fetched server HexElo entry by raw puuid or sha256 puuid_hash."""
+) -> tuple[bool, int, int, float, str]:
+    """Resolve optional pre-fetched Elo entry by raw puuid or sha256 puuid_hash.
+
+    Returns ``(rated, rating, games, wr, source)``.
+    """
     if not isinstance(elo_lookup, dict) or not elo_lookup or not puuid:
-        return False, 0
+        return False, 0, 0, 0.0, ""
     clean = puuid.strip()
     if not clean:
-        return False, 0
+        return False, 0, 0, 0.0, ""
     candidates: list[str] = [clean, clean.lower()]
     try:
         candidates.append(hash_puuid(clean))
@@ -548,8 +764,14 @@ def _lookup_elo_entry(
         rating_raw = entry.get("rating") if "rating" in entry else entry.get("display_rating")
         rating_val = _safe_int(rating_raw, 0)
         if bool(rated_flag) and rating_val > 0:
-            return True, rating_val
-    return False, 0
+            games_val = max(0, _safe_int(entry.get("games"), 0))
+            try:
+                wr_val = max(0.0, min(1.0, float(entry.get("wr") or 0.0)))
+            except (TypeError, ValueError):
+                wr_val = 0.0
+            src_val = str(entry.get("source") or "").strip()
+            return True, rating_val, games_val, wr_val, src_val
+    return False, 0, 0, 0.0, ""
 
 
 def _resolve_my_puuid(lcu: LcuClient, my_puuid: str = "") -> str:
@@ -634,8 +856,11 @@ def _scout_teams_readonly(
                 hidden_history = True
                 degraded_count += 1
 
-        elo_rated, elo_rating = _lookup_elo_entry(elo_lookup, puuid)
-        if elo_rated:
+        elo_rated, elo_rating, elo_games, elo_wr, elo_source = _lookup_elo_entry(elo_lookup, puuid)
+        use_puzzle_fallback = (
+            elo_rated and elo_source == "local_puzzle" and (hidden_history or aram_games < 3)
+        )
+        if elo_rated and (elo_source != "local_puzzle" or use_puzzle_fallback):
             hex_rating = int(elo_rating)
             is_unrated = False
         elif aram_games <= 0:
@@ -647,6 +872,31 @@ def _scout_teams_readonly(
             eff_base = base_rating if base_rating > 0 else 2000
             hex_rating = _estimate_hex_rating(eff_base, aram_wr, aram_games, kda)
             is_unrated = False
+
+        perf_score, eval_tier, eval_tags, avg_dpm, dmg_gold_ratio = _compute_player_evaluation(
+            history,
+            puuid,
+            current_champ_id=champ_id,
+            hex_rating=hex_rating,
+            aram_wr=aram_wr,
+            aram_games=aram_games,
+            streak_tag=streak_tag,
+        )
+        if use_puzzle_fallback:
+            puzzle_tag = f"拼图{elo_games}场" if elo_games > 0 else "拼图命中"
+            eval_tags = tuple([puzzle_tag, *list(eval_tags)][:2])
+            if aram_games <= 0 and elo_games > 0:
+                aram_games = elo_games
+                aram_wr = elo_wr
+            if not eval_tier:
+                if hex_rating >= 2900:
+                    eval_tier = "小代"
+                elif hex_rating >= 2350:
+                    eval_tier = "上等马"
+                elif hex_rating >= 1900:
+                    eval_tier = "中等马"
+                else:
+                    eval_tier = "下等马"
 
         card = PlayerScoutCard(
             puuid=puuid,
@@ -665,6 +915,11 @@ def _scout_teams_readonly(
             is_mvp_carry=False,
             is_unrated=is_unrated,
             rank_prior=int(base_rating or 0),
+            perf_score=perf_score,
+            eval_tier=eval_tier,
+            eval_tags=eval_tags,
+            avg_dpm=avg_dpm,
+            dmg_gold_ratio=dmg_gold_ratio,
         )
         return card, game_ids
 
@@ -882,6 +1137,71 @@ def scout_last_match_readonly(
     )
 
 
+def scout_champ_select_allies_readonly(
+    lcu: LcuClient,
+    store: DataStore | None,
+    my_puuid: str = "",
+    pace_s: float = 0.04,
+    elo_lookup: dict[str, dict[str, Any]] | None = None,
+) -> LobbyScoutSnapshot | None:
+    """Read-only scout of local team (5 allies) during ChampSelect (enemies are hidden by Riot)."""
+    get_cs = getattr(lcu, "get_champ_select_session", None)
+    if not callable(get_cs):
+        return None
+    try:
+        cs = get_cs()
+    except Exception as exc:
+        logger.debug("LobbyScout get_champ_select_session failed: %s", exc)
+        return None
+    if not isinstance(cs, dict):
+        return None
+
+    my_team_raw = [m for m in (cs.get("myTeam") or []) if isinstance(m, dict)]
+    if not my_team_raw:
+        return None
+
+    get_by_id = getattr(lcu, "get_summoner_by_id", None)
+    members: list[dict[str, Any]] = []
+    for entry in my_team_raw:
+        puuid = str(entry.get("puuid") or "").strip()
+        sname = _extract_summoner_name(entry)
+        sid = entry.get("summonerId")
+        if not puuid and sid is not None and callable(get_by_id):
+            try:
+                summ = get_by_id(sid)
+                if isinstance(summ, dict):
+                    puuid = str(summ.get("puuid") or "").strip()
+                    if not sname:
+                        sname = _extract_summoner_name(summ)
+            except Exception:
+                pass
+        cid = _safe_int(entry.get("championId"), 0)
+        if cid <= 0:
+            cid = _safe_int(entry.get("championPickIntent"), 0)
+        members.append(
+            {
+                "puuid": puuid,
+                "summonerName": sname,
+                "summonerId": sid,
+                "championId": cid,
+            }
+        )
+
+    if not any(m.get("puuid") for m in members):
+        return None
+
+    resolved_my_puuid = _resolve_my_puuid(lcu, my_puuid)
+    return _scout_teams_readonly(
+        lcu,
+        store,
+        members,
+        [],
+        resolved_my_puuid=resolved_my_puuid,
+        pace_s=pace_s,
+        elo_lookup=elo_lookup,
+    )
+
+
 def scout_active_or_last_match_readonly(
     lcu: LcuClient,
     store: DataStore | None,
@@ -889,16 +1209,21 @@ def scout_active_or_last_match_readonly(
     pace_s: float = 0.05,
     elo_lookup: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[LobbyScoutSnapshot | None, str]:
-    """Scout active game if in-game, else fall back to the most recent completed match.
+    """Scout active game if in-game/loading, allies if in ChampSelect, else last completed match.
 
-    Returns ``(snapshot, source)`` where ``source`` is ``"live"``, ``"champ_select"``,
-    ``"last_match"``, or ``"empty"``.
+    Returns ``(snapshot, source)`` where ``source`` is ``"live"``, ``"loading"``,
+    ``"champ_select"``, ``"last_match"``, or ``"empty"``.
     """
     live = scout_lobby_readonly(lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup)
     if live is not None and len(live.enemy_team) > 0:
         return live, "live"
     if live is not None and len(live.my_team) > 0:
         return live, "champ_select"
+    cs_allies = scout_champ_select_allies_readonly(
+        lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup
+    )
+    if cs_allies is not None and len(cs_allies.my_team) > 0:
+        return cs_allies, "champ_select"
     last = scout_last_match_readonly(lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup)
     if last is not None:
         return last, "last_match"

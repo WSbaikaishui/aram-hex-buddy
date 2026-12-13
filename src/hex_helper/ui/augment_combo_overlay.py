@@ -85,6 +85,10 @@ class AugmentComboOverlay(QWidget):
 
     COLLAPSED_W = 48
     COLLAPSED_MIN_H = 152
+    TOP_PILL_W = 114
+    TOP_PILL_H = 26
+    TOP_DOCK_X_RATIO = 0.22
+    TOP_DOCK_Y_MARGIN = 4
     EXPANDED_W = 316
     MIN_EXPANDED_W = 236
     MAX_EXPANDED_W = 760
@@ -106,6 +110,8 @@ class AugmentComboOverlay(QWidget):
         initial_pos: list[int] | None = None,
         initial_size: list[int] | None = None,
         initial_scale: float | None = None,
+        dock_position: str = "side",
+        pill_click_through: bool = False,
         y_ratio: float = 0.26,
     ) -> None:
         super().__init__()
@@ -117,6 +123,9 @@ class AugmentComboOverlay(QWidget):
         self._on_subcard_action = on_subcard_action
         self._on_toggle_screen_recording = on_toggle_screen_recording
         self._allow_screen_recording: bool = False
+        _dock_norm = str(dock_position or "side").strip().lower()
+        self._dock_position: str = "top" if _dock_norm == "top" else "side"
+        self._pill_click_through: bool = bool(pill_click_through)
         self._gesture_start_norm_rect: list[float] | None = None
         self._y_ratio = y_ratio
         self._target_screen: QScreen | None = None
@@ -143,10 +152,17 @@ class AugmentComboOverlay(QWidget):
         self._drag_offset: QPoint | None = None
         self._drag_press_global: QPoint | None = None
         self._did_drag: bool = False
-        self._anchor_left: bool = self._infer_initial_anchor_left(self._custom_pos)
-        self._anchor_right: bool = (
-            False if self._anchor_left else self._infer_initial_anchor_right(self._custom_pos)
+        self._anchor_left: bool = (
+            False if self._dock_position == "top" else self._infer_initial_anchor_left(self._custom_pos)
         )
+        self._anchor_right: bool = (
+            False
+            if (self._dock_position == "top" or self._anchor_left)
+            else self._infer_initial_anchor_right(self._custom_pos)
+        )
+        if self._dock_position == "top" and self._custom_pos is not None:
+            if self._infer_initial_anchor_left(self._custom_pos) or self._infer_initial_anchor_right(self._custom_pos):
+                self._custom_pos = None
         self._expanded: bool = False
         self._pre_picker_expanded: bool | None = None
         self._mode: str = "plan"  # "plan" | "picker"
@@ -227,6 +243,31 @@ class AugmentComboOverlay(QWidget):
         pill_lay.addWidget(self.pill_status_dot)
         pill_lay.addWidget(self.pill_expand_btn, alignment=Qt.AlignmentFlag.AlignCenter)
         root_lay.addWidget(self.pill)
+
+        # === Ultra-slim Horizontal Top-Left Empty-Space Pill ===
+        self.top_pill = QFrame()
+        self.top_pill.setObjectName("ComboTopDockPill")
+        self.top_pill.setFixedSize(self.TOP_PILL_W, self.TOP_PILL_H)
+        self.top_pill.setStyleSheet(
+            "QFrame#ComboTopDockPill { background-color: rgba(11, 17, 32, 215); "
+            "border: 1px solid rgba(56, 189, 248, 115); border-radius: 7px; }"
+        )
+        ctp_lay = QHBoxLayout(self.top_pill)
+        ctp_lay.setContentsMargins(8, 2, 7, 2)
+        ctp_lay.setSpacing(5)
+        self.top_pill_dot = QLabel("●")
+        self.top_pill_dot.setStyleSheet("border: none; background: transparent; color: #38BDF8; font-size: 9px;")
+        self.top_pill_lbl = QLabel("联动")
+        self.top_pill_lbl.setStyleSheet("border: none; background: transparent; color: #F1F5F9; font-size: 11px; font-weight: bold;")
+        self.top_pill_key = QLabel("F7")
+        self.top_pill_key.setStyleSheet(
+            "background-color: rgba(56, 189, 248, 34); border: 1px solid rgba(56, 189, 248, 120); "
+            "border-radius: 4px; padding: 0px 4px; color: #7DD3FC; font-size: 9px; font-weight: bold;"
+        )
+        ctp_lay.addWidget(self.top_pill_dot)
+        ctp_lay.addWidget(self.top_pill_lbl, 1)
+        ctp_lay.addWidget(self.top_pill_key)
+        root_lay.addWidget(self.top_pill)
 
         # === Expanded Dual-Mode Panel (Adaptive Hextech HUD) ===
         self.panel = QFrame()
@@ -412,6 +453,12 @@ class AugmentComboOverlay(QWidget):
 
         root_lay.addWidget(self.panel)
         self.panel.hide()
+        if self._dock_position == "top":
+            self.pill.hide()
+            self.top_pill.show()
+        else:
+            self.top_pill.hide()
+            self.pill.show()
 
         self._edge_l = HextechEdgeHandle(self.panel, "l", show_notch=False)
         self._edge_r = HextechEdgeHandle(
@@ -1017,6 +1064,11 @@ class AugmentComboOverlay(QWidget):
                 h = auto_h
             if self.panel.height() != h or self.panel.minimumHeight() != h or self.panel.maximumHeight() != h:
                 self.panel.setFixedHeight(h)
+        elif self._dock_position == "top":
+            w = self.TOP_PILL_W
+            h = self.TOP_PILL_H
+            if self.top_pill.width() != w or self.top_pill.height() != h:
+                self.top_pill.setFixedSize(w, h)
         else:
             if self.pill.width() != w:
                 self.pill.setFixedWidth(w)
@@ -1033,7 +1085,14 @@ class AugmentComboOverlay(QWidget):
             if self.pill.height() != h or self.pill.minimumHeight() != h or self.pill.maximumHeight() != h:
                 self.pill.setFixedHeight(h)
 
-        if self._anchor_left:
+        if self._dock_position == "top" and self._custom_pos is None:
+            top_x = geo.left() + int(geo.width() * self.TOP_DOCK_X_RATIO)
+            x = max(geo.left() + 12, min(geo.right() - w - 12, top_x))
+            if self._expanded:
+                y = min(geo.top() + self.TOP_PILL_H + 8, max(geo.top() + 12, geo.bottom() - h - 16))
+            else:
+                y = geo.top() + self.TOP_DOCK_Y_MARGIN
+        elif self._anchor_left:
             y_base = (
                 self._custom_pos.y()
                 if self._custom_pos is not None
@@ -1070,11 +1129,67 @@ class AugmentComboOverlay(QWidget):
             self._on_closed_by_user()
         self.hide()
 
+    def _effective_click_through(self) -> bool:
+        return bool(self._pill_click_through and not self._expanded)
+
+    def set_dock_position(self, pos: str) -> None:
+        norm = "top" if str(pos or "side").strip().lower() == "top" else "side"
+        if self._dock_position == norm:
+            return
+        self._dock_position = norm
+        self._custom_pos = None
+        self._anchor_left = (norm != "top")
+        self._anchor_right = False
+        if not self._expanded:
+            if norm == "top":
+                self.pill.hide()
+                self.top_pill.show()
+            else:
+                self.top_pill.hide()
+                self.pill.show()
+        self._reposition()
+        if self.isVisible():
+            show_no_activate(
+                self,
+                click_through=self._effective_click_through(),
+                exclude_from_capture=not self._allow_screen_recording,
+            )
+
+    def set_pill_click_through(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._pill_click_through == flag:
+            return
+        self._pill_click_through = flag
+        if self.isVisible():
+            show_no_activate(
+                self,
+                click_through=self._effective_click_through(),
+                exclude_from_capture=not self._allow_screen_recording,
+            )
+
+    def reset_to_top_dock(self) -> None:
+        self._gesture_start_norm_rect = self._capture_norm_rect()[0]
+        self._dock_position = "top"
+        self._custom_pos = None
+        self._anchor_left = False
+        self._anchor_right = False
+        if not self._expanded:
+            self.pill.hide()
+            self.top_pill.show()
+        self._reposition()
+        if self._on_pos_changed:
+            self._on_pos_changed([self.x(), self.y()])
+        self._emit_geometry_changed("reset_top")
+
     def reset_to_left_edge(self) -> None:
         self._gesture_start_norm_rect = self._capture_norm_rect()[0]
+        self._dock_position = "side"
         self._custom_pos = None
         self._anchor_left = True
         self._anchor_right = False
+        if not self._expanded:
+            self.top_pill.hide()
+            self.pill.show()
         self._reposition()
         if self._on_pos_changed:
             self._on_pos_changed([self.x(), self.y()])
@@ -1097,7 +1212,7 @@ class AugmentComboOverlay(QWidget):
 
     def _apply_anti_strand_on_collapse(self, *, was_expanded: bool, prev_left: int, prev_right: int) -> None:
         """Prevent 48px collapsed pill from stranding in mid-screen when collapsing while un-anchored."""
-        if not was_expanded or self._anchor_left or self._anchor_right:
+        if not was_expanded or self._anchor_left or self._anchor_right or self._dock_position == "top":
             return
         screen = QGuiApplication.screenAt(self.frameGeometry().center()) or self._active_screen()
         if screen is None:
@@ -1134,6 +1249,7 @@ class AugmentComboOverlay(QWidget):
             self.setUpdatesEnabled(False)
             try:
                 self.pill.hide()
+                self.top_pill.hide()
                 self._reposition()
                 self.panel.show()
                 self._reposition()
@@ -1144,14 +1260,19 @@ class AugmentComboOverlay(QWidget):
             self.setUpdatesEnabled(False)
             try:
                 self.panel.hide()
-                self.pill.show()
+                if self._dock_position == "top":
+                    self.pill.hide()
+                    self.top_pill.show()
+                else:
+                    self.top_pill.hide()
+                    self.pill.show()
                 self._reposition()
             finally:
                 self.setUpdatesEnabled(True)
         if was_visible:
             show_no_activate(
                 self,
-                click_through=False,
+                click_through=self._effective_click_through(),
                 exclude_from_capture=not self._allow_screen_recording,
             )
 
@@ -1175,7 +1296,7 @@ class AugmentComboOverlay(QWidget):
         self._reposition()
         show_no_activate(
             self,
-            click_through=False,
+            click_through=self._effective_click_through(),
             exclude_from_capture=not self._allow_screen_recording,
         )
 
@@ -1214,12 +1335,17 @@ class AugmentComboOverlay(QWidget):
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.RightButton:
+            if self._pill_click_through and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                event.ignore()
+                return
             menu = QMenu(self)
             menu.setStyleSheet(HEXTECH_MENU_QSS)
             a_toggle = QAction("收起成小条" if self._expanded else "展开联动面板", menu)
             a_toggle.triggered.connect(self._user_toggle_expanded)
             a_reset_size = QAction("恢复默认尺寸（适配屏幕）", menu)
             a_reset_size.triggered.connect(self.reset_default_size)
+            a_reset_top = QAction("停靠到顶部空白区", menu)
+            a_reset_top.triggered.connect(self.reset_to_top_dock)
             a_reset = QAction("复位到屏幕左侧", menu)
             a_reset.triggered.connect(self.reset_to_left_edge)
             a_rec = QAction("录屏/截屏中显示悬浮窗", menu)
@@ -1230,6 +1356,7 @@ class AugmentComboOverlay(QWidget):
             a_hide.triggered.connect(self._close_by_user)
             menu.addAction(a_toggle)
             menu.addAction(a_reset_size)
+            menu.addAction(a_reset_top)
             menu.addAction(a_reset)
             menu.addSeparator()
             menu.addAction(a_rec)
@@ -1585,6 +1712,7 @@ class AugmentComboOverlay(QWidget):
         self.setUpdatesEnabled(False)
         try:
             self.pill.hide()
+            self.top_pill.hide()
             self._reposition()
             self.panel.show()
             self._reposition()

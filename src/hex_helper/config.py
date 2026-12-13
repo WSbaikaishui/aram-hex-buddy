@@ -307,6 +307,8 @@ class AppConfig:
     combo_auto_popup_on_picker: bool = False
     allow_screen_recording_overlays: bool = False
     drawer_show_build_recs: bool = True
+    drawer_dock_position: str = "top"  # "top" (top empty area) | "side" (classic right/left edge)
+    edge_pill_click_through: bool = True  # Win32 mouse pass-through on collapsed pills to avoid mid-fight misclicks
     champ_select_goal_mode: str = "climb"  # "climb" | "fun"
     lobby_scout_enabled: bool = True
     recap_template: str = DEFAULT_RECAP_TEMPLATE
@@ -527,6 +529,9 @@ class AppConfig:
 
         cfg.lol_install_dir = str(cfg.lol_install_dir or "").strip()
         cfg.first_run_completed = bool(cfg.first_run_completed)
+        dock_pos = str(getattr(cfg, "drawer_dock_position", "top") or "top").strip().lower()
+        cfg.drawer_dock_position = dock_pos if dock_pos in ("top", "side") else "top"
+        cfg.edge_pill_click_through = bool(getattr(cfg, "edge_pill_click_through", True))
         cfg.cloud_api_base = str(cfg.cloud_api_base or "").strip().rstrip("/")
         default_tier = _default_coach_tier()
         tier = str(cfg.coach_tier or default_tier).strip().lower()

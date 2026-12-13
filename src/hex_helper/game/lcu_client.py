@@ -362,6 +362,19 @@ class LcuClient:
         raw = self._get_json("/lol-summoner/v1/current-summoner")
         return raw if isinstance(raw, dict) else None
 
+    def get_champ_select_session(self) -> dict[str, Any] | None:
+        """Read-only GET of /lol-champ-select/v1/session."""
+        raw = self._get_json("/lol-champ-select/v1/session")
+        return raw if isinstance(raw, dict) else None
+
+    def get_summoner_by_id(self, summoner_id: int | str) -> dict[str, Any] | None:
+        """Read-only GET of /lol-summoner/v1/summoners/{summonerId}."""
+        sid = _safe_int(summoner_id, 0)
+        if sid <= 0:
+            return None
+        raw = self._get_json(f"/lol-summoner/v1/summoners/{sid}")
+        return raw if isinstance(raw, dict) else None
+
     def get_ranked_stats(self, puuid: str) -> dict[str, Any] | None:
         """Read-only GET of ranked tier summary for a player PUUID."""
         pid = str(puuid or "").strip()

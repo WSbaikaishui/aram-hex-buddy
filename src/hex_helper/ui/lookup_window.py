@@ -356,6 +356,9 @@ class LookupWindow(QWidget):
         on_open_community_group: Callable[[], None] | None = None,
         on_reset_overlay_sizes: Callable[[], None] | None = None,
         on_refresh_lobby_scout: Callable[[], None] | None = None,
+        on_toggle_snowball_crawl: Callable[[], None] | None = None,
+        on_import_elo_puzzle: Callable[[str], None] | None = None,
+        on_export_elo_puzzle: Callable[[str], None] | None = None,
         *,
         devlab_active: bool = False,
         on_devlab_badge_clicked: Callable[[], None] | None = None,
@@ -394,6 +397,11 @@ class LookupWindow(QWidget):
         self._on_open_community_group = on_open_community_group
         self._on_reset_overlay_sizes = on_reset_overlay_sizes
         self._on_refresh_lobby_scout = on_refresh_lobby_scout
+        self._on_toggle_snowball_crawl = on_toggle_snowball_crawl
+        self._on_import_elo_puzzle = on_import_elo_puzzle
+        self._on_export_elo_puzzle = on_export_elo_puzzle
+        self._puzzle_crawling: bool = False
+        self._puzzle_summary_cache: Any = None
         self._on_devlab_badge_clicked = on_devlab_badge_clicked
         self._on_search_settled = on_search_settled
         self._on_tab_changed = on_tab_changed
@@ -2607,19 +2615,20 @@ class LookupWindow(QWidget):
     def _build_settings_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(22, 8, 22, 8)
-        lay.setSpacing(6)
+        lay.setContentsMargins(20, 6, 20, 6)
+        lay.setSpacing(5)
 
         form_card = HextechInteractiveCard("#38BDF8")
         fl = QVBoxLayout(form_card)
-        fl.setContentsMargins(16, 10, 16, 10)
-        fl.setSpacing(6)
+        fl.setContentsMargins(14, 7, 14, 7)
+        fl.setSpacing(4)
 
         if not self._commercial:
             p_row = QHBoxLayout()
             p_lbl = QLabel("本地代理地址（留空直连）：")
             p_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1;")
             self.proxy_edit = QLineEdit(self._cfg.proxy_url)
+            self.proxy_edit.setFixedHeight(26)
             p_row.addWidget(p_lbl)
             p_row.addWidget(self.proxy_edit, 1)
             fl.addLayout(p_row)
@@ -2628,7 +2637,8 @@ class LookupWindow(QWidget):
         lf_lbl = QLabel("《英雄联盟》客户端 / lockfile 路径：" if self._commercial else "国服 LeagueClient lockfile 路径：")
         lf_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1;")
         self.lockfile_edit = QLineEdit(self._cfg.lockfile_path)
-        browse_btn = HextechActionButton("浏览选择", variant="gold", height=30)
+        self.lockfile_edit.setFixedHeight(26)
+        browse_btn = HextechActionButton("浏览选择", variant="gold", height=26)
         browse_btn.clicked.connect(self._browse_lockfile)
         lf_row.addWidget(lf_lbl)
         lf_row.addWidget(self.lockfile_edit, 1)
@@ -2652,8 +2662,8 @@ class LookupWindow(QWidget):
 
         chk_grid = QGridLayout()
         chk_grid.setContentsMargins(0, 0, 0, 0)
-        chk_grid.setHorizontalSpacing(16)
-        chk_grid.setVerticalSpacing(4)
+        chk_grid.setHorizontalSpacing(14)
+        chk_grid.setVerticalSpacing(2)
 
         self.peek_chk = QCheckBox("阵亡逛商店自动微展抽屉，复活后自动收起")
         self.peek_chk.setChecked(self._cfg.auto_peek_on_death)
@@ -2788,25 +2798,53 @@ class LookupWindow(QWidget):
         chk_grid.setColumnStretch(0, 1)
         chk_grid.setColumnStretch(1, 1)
         fl.addLayout(chk_grid)
+
+        dock_row = QHBoxLayout()
+        dock_row.setContentsMargins(0, 0, 0, 0)
+        dock_row.setSpacing(8)
+        dock_lbl = QLabel("浮窗停靠位置：")
+        dock_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1; font-weight: bold;")
+        self.drawer_dock_combo = QComboBox()
+        self.drawer_dock_combo.setMinimumWidth(148)
+        self.drawer_dock_combo.setFixedHeight(24)
+        self.drawer_dock_combo.addItem("顶部空白区（防误触）", "top")
+        self.drawer_dock_combo.addItem("传统左右侧边", "side")
+        cur_dock = str(getattr(self._cfg, "drawer_dock_position", "top") or "top").strip().lower()
+        d_idx = self.drawer_dock_combo.findData(cur_dock)
+        self.drawer_dock_combo.setCurrentIndex(d_idx if d_idx >= 0 else 0)
+        self.drawer_dock_combo.setToolTip(
+            "选择局内浮窗收起小条默认停靠位置：顶部空白区（远离左右走位滑鼠区）或传统左右侧边"
+        )
+        self.pill_click_through_chk = QCheckBox("收起小条鼠标穿透（防团战滑鼠误触，按 F3/F7 展开）")
+        self.pill_click_through_chk.setToolTip(
+            "开启后，收起状态的小条完全穿透鼠标点击与右键走位；展开后按 Shift+右键 打开菜单"
+        )
+        self.pill_click_through_chk.setChecked(bool(getattr(self._cfg, "edge_pill_click_through", True)))
+        dock_row.addWidget(dock_lbl)
+        dock_row.addWidget(self.drawer_dock_combo)
+        dock_row.addWidget(self.pill_click_through_chk)
+        dock_row.addStretch(1)
+        fl.addLayout(dock_row)
+
         self._refresh_data_band_hint()
         self.client_locale_combo.currentIndexChanged.connect(lambda _idx: self._refresh_locale_ocr_hint())
         self._refresh_locale_ocr_hint()
 
         # Compact Custom Hotkey Strip
         hk_bar = QFrame()
-        hk_bar.setFixedHeight(34)
+        hk_bar.setFixedHeight(30)
         hk_bar.setStyleSheet(
             "QFrame { background-color: rgba(15, 23, 42, 225); border: 1px solid rgba(56, 189, 248, 72); "
             "border-radius: 8px; }"
         )
         hk_row = QHBoxLayout(hk_bar)
-        hk_row.setContentsMargins(10, 3, 8, 3)
+        hk_row.setContentsMargins(10, 2, 8, 2)
         hk_row.setSpacing(8)
         hk_ttl = QLabel("游戏快捷键：")
         hk_ttl.setStyleSheet("border: none; background: transparent; color: #38BDF8; font-size: 11px; font-weight: bold;")
         self.hotkeys_summary_lbl = QLabel(format_hotkeys_summary(self._cfg.hotkeys))
         self.hotkeys_summary_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1; font-size: 10px;")
-        self.open_hotkeys_btn = HextechActionButton("自定义快捷键", variant="cyan", height=26)
+        self.open_hotkeys_btn = HextechActionButton("自定义快捷键", variant="cyan", height=24)
         self.open_hotkeys_btn.setMinimumWidth(104)
         self.open_hotkeys_btn.setToolTip("打开游戏级快捷键设置面板（支持双侧边栏收起、组合键与冲突互换）")
         self.open_hotkeys_btn.clicked.connect(lambda: self._on_open_hotkeys and self._on_open_hotkeys())
@@ -2816,11 +2854,11 @@ class LookupWindow(QWidget):
         fl.addWidget(hk_bar)
 
         save_row = QHBoxLayout()
-        save_btn = HextechActionButton("确认并保存设置", variant="cyan", pointed_right=True, height=30)
+        save_btn = HextechActionButton("确认并保存设置", variant="cyan", pointed_right=True, height=28)
         save_btn.clicked.connect(self._save_clicked)
-        self.toggle_combo_btn = HextechActionButton("预览/切换海克斯联动浮窗 (F7)", variant="gold", height=30)
+        self.toggle_combo_btn = HextechActionButton("预览/切换海克斯联动浮窗 (F7)", variant="gold", height=28)
         self.toggle_combo_btn.clicked.connect(lambda: self._on_toggle_combo and self._on_toggle_combo())
-        self.reset_overlay_sizes_btn = HextechActionButton("重置左右悬浮窗尺寸", variant="gold", height=30)
+        self.reset_overlay_sizes_btn = HextechActionButton("重置左右悬浮窗尺寸", variant="gold", height=28)
         self.reset_overlay_sizes_btn.setToolTip(
             "将左右两侧推荐悬浮窗恢复至当前屏幕（含 4K）自适应默认尺寸与字号；也可双击浮窗边角缩放把手一键恢复"
         )
@@ -2831,7 +2869,7 @@ class LookupWindow(QWidget):
         save_row.addWidget(self.toggle_combo_btn)
         save_row.addWidget(self.reset_overlay_sizes_btn)
         if not self._commercial:
-            self.seal_sandbox_btn = HextechActionButton("预览海克斯封印与 720ms 破封沙盒", variant="gold", height=30)
+            self.seal_sandbox_btn = HextechActionButton("预览海克斯封印与 720ms 破封沙盒", variant="gold", height=28)
             self.seal_sandbox_btn.clicked.connect(self.open_seal_sandbox)
             save_row.addWidget(self.seal_sandbox_btn)
         save_row.addStretch(1)
@@ -2879,14 +2917,14 @@ class LookupWindow(QWidget):
     def _build_lobby_scout_page(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 8, 16, 8)
+        lay.setSpacing(6)
 
         # 1. Top Summary & Refresh Banner
         summary_card = HextechInteractiveCard("#2DD4BF")
         sl = QHBoxLayout(summary_card)
-        sl.setContentsMargins(16, 10, 14, 10)
-        sl.setSpacing(12)
+        sl.setContentsMargins(14, 7, 12, 7)
+        sl.setSpacing(10)
 
         left_col = QVBoxLayout()
         left_col.setSpacing(3)
@@ -2906,7 +2944,7 @@ class LookupWindow(QWidget):
         title_row.addStretch(1)
 
         self.scout_subtitle_lbl = QLabel(
-            "基于 LCU 排位段位 + 近 15 场海克斯战绩估算，非官方后台精确 MMR · 进局自动刷新，平时可一键回看上局 10 人"
+            "选人自动扫我方 5 人 · 进读条界面自动扫敌我 10 人 · 大厅可一键回看上局（基于 LCU 段位+近 15 场海克斯表现估算）"
         )
         self.scout_subtitle_lbl.setWordWrap(True)
         self.scout_subtitle_lbl.setStyleSheet(
@@ -2948,6 +2986,67 @@ class LookupWindow(QWidget):
         self.scout_refresh_btn.clicked.connect(self._handle_refresh_lobby_scout_clicked)
         sl.addWidget(self.scout_refresh_btn)
         lay.addWidget(summary_card)
+
+        # 1.5 Compact Snowball Local Elo Puzzle Bar (0-cost friend-group sharing)
+        self.scout_puzzle_bar = QFrame()
+        self.scout_puzzle_bar.setStyleSheet(
+            "QFrame { background-color: rgba(15, 23, 42, 222); "
+            "border: 1px solid rgba(45, 212, 191, 52); border-radius: 8px; }"
+        )
+        pbl = QHBoxLayout(self.scout_puzzle_bar)
+        pbl.setContentsMargins(10, 5, 10, 5)
+        pbl.setSpacing(8)
+
+        pz_badge = QLabel("雪球拼图库")
+        pz_badge.setStyleSheet(
+            "background-color: rgba(20, 184, 166, 36); border: 1px solid rgba(45, 212, 191, 120); "
+            "border-radius: 5px; padding: 2px 7px; color: #5EEAD4; font-size: 10px; font-weight: bold;"
+        )
+        pbl.addWidget(pz_badge)
+
+        self.scout_puzzle_lbl = QLabel("已收录 0 局 · 0 人（空闲点右侧滚雪球，同分段隐藏战绩也能出分）")
+        self.scout_puzzle_lbl.setStyleSheet(
+            "border: none; background: transparent; color: #CBD5E1; font-size: 11px;"
+        )
+        pbl.addWidget(self.scout_puzzle_lbl, 1)
+
+        _pz_btn_qss = (
+            "QPushButton { background-color: rgba(30, 41, 59, 220); "
+            "border: 1px solid rgba(148, 163, 184, 72); border-radius: 6px; "
+            "padding: 2px 9px; color: #E2E8F0; font-size: 11px; }"
+            "QPushButton:hover { background-color: rgba(51, 65, 85, 240); border-color: #2DD4BF; color: #FFFFFF; }"
+            "QPushButton:disabled { color: #64748B; border-color: rgba(148, 163, 184, 30); }"
+        )
+        self.scout_snowball_btn = QPushButton("滚雪球扩展")
+        self.scout_snowball_btn.setFixedHeight(24)
+        self.scout_snowball_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(13, 148, 136, 48); "
+            "border: 1px solid rgba(45, 212, 191, 145); border-radius: 6px; "
+            "padding: 2px 10px; color: #5EEAD4; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: rgba(20, 184, 166, 86); color: #FFFFFF; }"
+        )
+        self.scout_snowball_btn.setToolTip(
+            "空闲时从自己最近对局出发，只读限速向外滚雪球拉取同分段公开战绩，\n"
+            "自动拼出隐藏战绩路人的胜率与 Elo 分；进入游戏自动暂停。"
+        )
+        self.scout_snowball_btn.clicked.connect(self._handle_toggle_snowball_clicked)
+        pbl.addWidget(self.scout_snowball_btn)
+
+        self.scout_import_btn = QPushButton("导入拼图")
+        self.scout_import_btn.setFixedHeight(24)
+        self.scout_import_btn.setStyleSheet(_pz_btn_qss)
+        self.scout_import_btn.setToolTip("导入群友导出的 .jsonl 零隐私对局拼图，自动去重合并并重算本地 Elo")
+        self.scout_import_btn.clicked.connect(self._handle_import_puzzle_clicked)
+        pbl.addWidget(self.scout_import_btn)
+
+        self.scout_export_btn = QPushButton("导出分享")
+        self.scout_export_btn.setFixedHeight(24)
+        self.scout_export_btn.setStyleSheet(_pz_btn_qss)
+        self.scout_export_btn.setToolTip("导出零隐私对局拼图（仅含脱敏哈希与胜负，不含任何 ID/昵称），发群友合并")
+        self.scout_export_btn.clicked.connect(self._handle_export_puzzle_clicked)
+        pbl.addWidget(self.scout_export_btn)
+
+        lay.addWidget(self.scout_puzzle_bar)
 
         # 2. Compact Insight Bar (Enemy Threat + Premades + Degraded Note)
         self.scout_insight_bar = QFrame()
@@ -2991,6 +3090,72 @@ class LookupWindow(QWidget):
             self._on_refresh_lobby_scout()
         else:
             self.set_lobby_scout(None, source="empty", error="未连接英雄联盟客户端（请先启动 LoL / WeGame）")
+
+    def _handle_toggle_snowball_clicked(self) -> None:
+        if self._on_toggle_snowball_crawl is not None:
+            self._on_toggle_snowball_crawl()
+
+    def _handle_import_puzzle_clicked(self) -> None:
+        if self._on_import_elo_puzzle is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入群友零隐私拼图文件",
+            "",
+            "JSONL 拼图文件 (*.jsonl);;所有文件 (*.*)",
+        )
+        if path:
+            self._on_import_elo_puzzle(path)
+
+    def _handle_export_puzzle_clicked(self) -> None:
+        if self._on_export_elo_puzzle is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出零隐私拼图文件分享给群友",
+            "hex_elo_puzzle.jsonl",
+            "JSONL 拼图文件 (*.jsonl);;所有文件 (*.*)",
+        )
+        if path:
+            self._on_export_elo_puzzle(path)
+
+    def set_puzzle_summary(self, summary: Any, *, status_note: str = "") -> None:
+        """Update the Snowball Elo Puzzle toolbar summary text."""
+        self._puzzle_summary_cache = summary
+        if not hasattr(self, "scout_puzzle_lbl") or self.scout_puzzle_lbl is None:
+            return
+        matches_n = max(0, int(getattr(summary, "matches_count", 0) or 0))
+        players_n = max(0, int(getattr(summary, "players_total", 0) or 0))
+        rated_n = max(0, int(getattr(summary, "rated_players", 0) or 0))
+        if matches_n > 0:
+            base = f"已收录 {matches_n} 局 · {players_n} 人（{rated_n} 人已出分）"
+        else:
+            base = "已收录 0 局 · 0 人（空闲点右侧滚雪球，同分段隐藏战绩也能出分）"
+        note = str(status_note or "").strip()
+        self.scout_puzzle_lbl.setText(f"{base} · {note}" if note else base)
+
+    def set_puzzle_crawling(self, crawling: bool, note: str = "") -> None:
+        """Toggle snowball crawl active state in the toolbar."""
+        self._puzzle_crawling = bool(crawling)
+        if hasattr(self, "scout_snowball_btn") and self.scout_snowball_btn is not None:
+            if self._puzzle_crawling:
+                self.scout_snowball_btn.setText("停止扩展")
+                self.scout_snowball_btn.setStyleSheet(
+                    "QPushButton { background-color: rgba(225, 29, 72, 58); "
+                    "border: 1px solid rgba(251, 113, 133, 165); border-radius: 6px; "
+                    "padding: 2px 10px; color: #FDA4AF; font-size: 11px; font-weight: bold; }"
+                    "QPushButton:hover { background-color: rgba(225, 29, 72, 96); color: #FFFFFF; }"
+                )
+            else:
+                self.scout_snowball_btn.setText("滚雪球扩展")
+                self.scout_snowball_btn.setStyleSheet(
+                    "QPushButton { background-color: rgba(13, 148, 136, 48); "
+                    "border: 1px solid rgba(45, 212, 191, 145); border-radius: 6px; "
+                    "padding: 2px 10px; color: #5EEAD4; font-size: 11px; font-weight: bold; }"
+                    "QPushButton:hover { background-color: rgba(20, 184, 166, 86); color: #FFFFFF; }"
+                )
+        if note and hasattr(self, "scout_puzzle_lbl") and self.scout_puzzle_lbl is not None:
+            self.scout_puzzle_lbl.setText(note)
 
     def set_lobby_scout_loading(self, loading: bool, status_text: str = "") -> None:
         self._lobby_scout_loading = bool(loading)
@@ -3062,17 +3227,17 @@ class LookupWindow(QWidget):
         if card.is_mvp_carry:
             accent = "#FBBF24"
         row = HextechInteractiveCard(accent)
-        row.setMinimumHeight(64)
+        row.setMinimumHeight(54)
         hl = QHBoxLayout(row)
-        hl.setContentsMargins(12, 8, 12, 8)
-        hl.setSpacing(10)
+        hl.setContentsMargins(10, 5, 10, 5)
+        hl.setSpacing(9)
 
         # Avatar
         av = QLabel()
-        av.setFixedSize(40, 40)
+        av.setFixedSize(36, 36)
         av.setAlignment(Qt.AlignmentFlag.AlignCenter)
         av.setStyleSheet("border: none; background: transparent;")
-        pm = self._get_scout_champion_pixmap(card.champion_id, 40, accent)
+        pm = self._get_scout_champion_pixmap(card.champion_id, 36, accent)
         if pm is not None:
             av.setPixmap(pm)
         else:
@@ -3080,13 +3245,13 @@ class LookupWindow(QWidget):
             av.setText(initial)
             av.setStyleSheet(
                 f"background-color: rgba(15, 23, 42, 235); border: 1.5px solid {accent}; "
-                "border-radius: 20px; color: #F8FAFC; font-size: 14px; font-weight: bold;"
+                "border-radius: 18px; color: #F8FAFC; font-size: 13px; font-weight: bold;"
             )
         hl.addWidget(av)
 
         # Middle 2-line player metadata
         mid = QVBoxLayout()
-        mid.setSpacing(4)
+        mid.setSpacing(3)
 
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
@@ -3102,17 +3267,49 @@ class LookupWindow(QWidget):
         top_row.addWidget(champ_lbl)
 
         if card.summoner_name:
-            sname = (card.summoner_name[:11] + "…") if len(card.summoner_name) > 12 else card.summoner_name
+            sname = (card.summoner_name[:9] + "…") if len(card.summoner_name) > 10 else card.summoner_name
             sn_lbl = QLabel(sname)
             sn_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 11px;")
             sn_lbl.setToolTip(card.summoner_name)
             top_row.addWidget(sn_lbl)
 
+        eval_tier = getattr(card, "eval_tier", "") or ""
+        if eval_tier:
+            tier_styles = {
+                "通天代": ("rgba(251, 191, 36, 44)", "rgba(251, 191, 36, 175)", "#FDE68A"),
+                "小代": ("rgba(192, 132, 252, 40)", "rgba(192, 132, 252, 165)", "#E9D5FF"),
+                "上等马": ("rgba(45, 212, 191, 36)", "rgba(45, 212, 191, 145)", "#5EEAD4"),
+                "中等马": ("rgba(56, 189, 248, 28)", "rgba(56, 189, 248, 115)", "#BAE6FD"),
+                "下等马": ("rgba(251, 146, 60, 34)", "rgba(251, 146, 60, 140)", "#FED7AA"),
+                "牛马": ("rgba(244, 63, 94, 38)", "rgba(251, 113, 133, 155)", "#FDA4AF"),
+            }
+            bg_c, bd_c, fg_c = tier_styles.get(
+                eval_tier,
+                ("rgba(30, 41, 59, 210)", "rgba(148, 163, 184, 70)", "#CBD5E1"),
+            )
+            et_pill = QLabel(eval_tier)
+            et_pill.setStyleSheet(
+                f"background-color: {bg_c}; border: 1px solid {bd_c}; "
+                f"border-radius: 5px; padding: 1px 6px; color: {fg_c}; font-size: 10px; font-weight: bold;"
+            )
+            perf_v = int(getattr(card, "perf_score", 0) or 0)
+            dpm_v = int(getattr(card, "avg_dpm", 0) or 0)
+            ratio_v = float(getattr(card, "dmg_gold_ratio", 0.0) or 0.0)
+            tip_parts = [f"综合战力评价：{eval_tier}"]
+            if perf_v > 0:
+                tip_parts.append(f"近15场战力分：{perf_v}（100为均线）")
+            if dpm_v > 0:
+                tip_parts.append(f"分均输出：{dpm_v:,}/分")
+            if ratio_v > 0:
+                tip_parts.append(f"伤害转化率：{ratio_v:.2f}x")
+            et_pill.setToolTip("\n".join(tip_parts))
+            top_row.addWidget(et_pill)
+
         if card.is_mvp_carry:
-            mvp_pill = QLabel("👑 全场最高")
+            mvp_pill = QLabel("👑 最高")
             mvp_pill.setStyleSheet(
                 "background-color: rgba(251, 191, 36, 36); border: 1px solid rgba(251, 191, 36, 150); "
-                "border-radius: 5px; padding: 1px 6px; color: #FDE68A; font-size: 10px; font-weight: bold;"
+                "border-radius: 5px; padding: 1px 5px; color: #FDE68A; font-size: 10px; font-weight: bold;"
             )
             top_row.addWidget(mvp_pill)
 
@@ -3120,7 +3317,7 @@ class LookupWindow(QWidget):
             pm_pill = QLabel(card.premade_group)
             pm_pill.setStyleSheet(
                 "background-color: rgba(168, 85, 247, 36); border: 1px solid rgba(192, 132, 252, 140); "
-                "border-radius: 5px; padding: 1px 6px; color: #E9D5FF; font-size: 10px; font-weight: bold;"
+                "border-radius: 5px; padding: 1px 5px; color: #E9D5FF; font-size: 10px; font-weight: bold;"
             )
             top_row.addWidget(pm_pill)
         top_row.addStretch(1)
@@ -3149,7 +3346,13 @@ class LookupWindow(QWidget):
         if card.aram_games > 0:
             wr_pct = int(round(card.aram_wr * 100))
             wr_c = "#34D399" if wr_pct >= 55 else ("#FB7185" if wr_pct <= 42 else "#CBD5E1")
-            wr_lbl = QLabel(f"近{card.aram_games}场 胜率 {wr_pct}% · KDA {card.kda:.1f}")
+            if card.kda > 0:
+                wr_txt = f"近{card.aram_games}场 胜率 {wr_pct}% · KDA {card.kda:.1f}"
+            elif card.hidden_history:
+                wr_txt = f"拼图{card.aram_games}场 胜率 {wr_pct}%（已破隐藏）"
+            else:
+                wr_txt = f"近{card.aram_games}场 胜率 {wr_pct}%"
+            wr_lbl = QLabel(wr_txt)
             wr_lbl.setStyleSheet(f"border: none; background: transparent; color: {wr_c}; font-size: 11px;")
             bot_row.addWidget(wr_lbl)
         elif card.hidden_history:
@@ -3167,15 +3370,38 @@ class LookupWindow(QWidget):
             st_pill.setStyleSheet(
                 (
                     "background-color: rgba(16, 185, 129, 36); border: 1px solid rgba(52, 211, 153, 130); "
-                    "border-radius: 5px; padding: 1px 6px; color: #6EE7B7; font-size: 10px; font-weight: bold;"
+                    "border-radius: 5px; padding: 1px 5px; color: #6EE7B7; font-size: 10px; font-weight: bold;"
                 )
                 if is_win
                 else (
                     "background-color: rgba(244, 63, 94, 34); border: 1px solid rgba(251, 113, 133, 130); "
-                    "border-radius: 5px; padding: 1px 6px; color: #FDA4AF; font-size: 10px; font-weight: bold;"
+                    "border-radius: 5px; padding: 1px 5px; color: #FDA4AF; font-size: 10px; font-weight: bold;"
                 )
             )
             bot_row.addWidget(st_pill)
+
+        eval_tags = tuple(getattr(card, "eval_tags", ()) or ())
+        for etag in eval_tags[:2]:
+            is_puzzle_tag = etag.startswith("拼图")
+            is_warn_tag = etag in ("红温警告", "敢死队", "输出低迷")
+            tag_lbl = QLabel(etag)
+            if is_puzzle_tag:
+                tag_qss = (
+                    "background-color: rgba(16, 185, 129, 36); border: 1px solid rgba(52, 211, 153, 145); "
+                    "border-radius: 5px; padding: 1px 5px; color: #6EE7B7; font-size: 10px; font-weight: bold;"
+                )
+            elif is_warn_tag:
+                tag_qss = (
+                    "background-color: rgba(244, 63, 94, 28); border: 1px solid rgba(251, 113, 133, 110); "
+                    "border-radius: 5px; padding: 1px 5px; color: #FDA4AF; font-size: 10px;"
+                )
+            else:
+                tag_qss = (
+                    "background-color: rgba(14, 165, 233, 28); border: 1px solid rgba(56, 189, 248, 110); "
+                    "border-radius: 5px; padding: 1px 5px; color: #7DD3FC; font-size: 10px;"
+                )
+            tag_lbl.setStyleSheet(tag_qss)
+            bot_row.addWidget(tag_lbl)
         bot_row.addStretch(1)
         mid.addLayout(bot_row)
         hl.addLayout(mid, 1)
@@ -3184,9 +3410,10 @@ class LookupWindow(QWidget):
         score_col = QVBoxLayout()
         score_col.setSpacing(1)
         score_col.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        perf_val = int(getattr(card, "perf_score", 0) or 0)
         if not card.is_unrated and card.hex_rating > 0:
             val_txt = str(card.hex_rating)
-            cap_txt = "隐藏分"
+            cap_txt = f"战力 {perf_val}" if perf_val > 0 else "隐藏分"
             val_color = rating_color
         elif card.rank_prior > 0:
             val_txt = f"~{card.rank_prior}"
@@ -3286,8 +3513,13 @@ class LookupWindow(QWidget):
                 "background-color: rgba(16, 185, 129, 36); border: 1px solid rgba(52, 211, 153, 140); "
                 "border-radius: 6px; padding: 2px 8px; color: #6EE7B7; font-size: 11px; font-weight: bold;",
             ),
+            "loading": (
+                "● 读条界面实时 10 人",
+                "background-color: rgba(20, 184, 166, 40); border: 1px solid rgba(45, 212, 191, 150); "
+                "border-radius: 6px; padding: 2px 8px; color: #5EEAD4; font-size: 11px; font-weight: bold;",
+            ),
             "champ_select": (
-                "● 选人阶段（敌方载入后可见）",
+                "● 选人阶段（我方 5 人 · 读条后自动补全敌方）",
                 "background-color: rgba(245, 158, 11, 36); border: 1px solid rgba(251, 191, 36, 130); "
                 "border-radius: 6px; padding: 2px 8px; color: #FDE68A; font-size: 11px; font-weight: bold;",
             ),
@@ -3331,7 +3563,15 @@ class LookupWindow(QWidget):
         if snap.premade_notes:
             insights.append("车队检测：" + "  ·  ".join(snap.premade_notes))
         if snap.degraded_count > 0:
-            insights.append(f"{snap.degraded_count} 人隐藏战绩（无法读取近期场次）")
+            cracked_cnt = sum(
+                1
+                for c in (*snap.my_team, *snap.enemy_team)
+                if c.hidden_history and not c.is_unrated and c.hex_rating > 0
+            )
+            if cracked_cnt > 0:
+                insights.append(f"{snap.degraded_count} 人隐藏战绩（雪球拼图已破 {cracked_cnt} 人）")
+            else:
+                insights.append(f"{snap.degraded_count} 人隐藏战绩（可用上方雪球拼图破译）")
         if insights:
             self.scout_insight_lbl.setText("   |   ".join(insights))
             self.scout_insight_bar.show()
@@ -3348,7 +3588,7 @@ class LookupWindow(QWidget):
             (False, snap.my_team, f"我方阵营（{len(snap.my_team)} 人）", "#38BDF8", ally_avg),
         ):
             col_box = QVBoxLayout()
-            col_box.setSpacing(7)
+            col_box.setSpacing(5)
 
             hdr = QFrame()
             hdr.setStyleSheet(
@@ -3356,7 +3596,7 @@ class LookupWindow(QWidget):
                 f"border: 1px solid rgba(148, 163, 184, 34); border-left: 3px solid {hdr_accent}; border-radius: 8px; }}"
             )
             hl = QHBoxLayout(hdr)
-            hl.setContentsMargins(12, 6, 12, 6)
+            hl.setContentsMargins(12, 4, 12, 4)
             h_lbl = QLabel(col_title)
             h_lbl.setFont(display_font(11, bold=True))
             h_lbl.setStyleSheet(f"border: none; background: transparent; color: {hdr_accent};")
@@ -3568,6 +3808,11 @@ class LookupWindow(QWidget):
         self._cfg.telemetry_enabled = self.telemetry_chk.isChecked()
         self._cfg.allow_screen_recording_overlays = self.screen_recording_chk.isChecked()
         self._cfg.drawer_show_build_recs = self.drawer_build_recs_chk.isChecked()
+        if hasattr(self, "drawer_dock_combo") and self.drawer_dock_combo is not None:
+            dock_val = str(self.drawer_dock_combo.currentData() or "top").strip().lower()
+            self._cfg.drawer_dock_position = dock_val if dock_val in ("top", "side") else "top"
+        if hasattr(self, "pill_click_through_chk") and self.pill_click_through_chk is not None:
+            self._cfg.edge_pill_click_through = self.pill_click_through_chk.isChecked()
         if hasattr(self, "data_band_combo") and self.data_band_combo is not None:
             band_val = str(self.data_band_combo.currentData() or "all").strip().lower()
             self._cfg.data_band_mode = band_val if band_val in DATA_BAND_MODES else "all"
