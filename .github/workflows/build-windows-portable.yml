@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. 1.6.3-personal)"
+        description: "Release version tag (e.g. 1.6.4-personal)"
         required: false
-        default: "1.6.3-personal"
+        default: "1.6.4-personal"
   push:
     branches: ["main", "main-custom"]
     tags: ["v*"]
@@ -56,16 +56,17 @@ jobs:
           } elseif ("${{ github.ref_type }}" -eq "tag") {
             $v = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $v = "1.6.3-personal"
+            $v = "1.6.4-personal"
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Build Windows portable zip (dev/personal edition with direct Gemini)
+      - name: Build Windows Setup EXE & portable zip (personal edition)
         run: |
           python scripts/build_windows_release.py `
             --version "${{ steps.ver.outputs.version }}" `
             --edition dev `
-            --seed-cache-dir build/seed_cache
+            --seed-cache-dir build/seed_cache `
+            --build-setup-exe
 
       - name: Smoke-boot frozen HexHelper.exe on Windows
         shell: pwsh
@@ -93,22 +94,35 @@ jobs:
           }
           Write-Host "Frozen HexHelper.exe smoke-boot PASSED (patch=$($parsed.dataset_patch), modules=$($parsed.verified_modules -join ', '))"
 
-      - name: Compute SHA-256 checksum
+      - name: Compute SHA-256 checksums
         shell: pwsh
         run: |
+          $setup = Get-ChildItem -Path dist -Filter "HexHelper_Setup_v*_win64.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Setup EXE not found in dist/" }
+          $setupHash = (Get-FileHash -Path $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  $($setup.Name)" | Out-File -FilePath "$($setup.FullName).sha256" -Encoding ascii
+          Write-Host "Built $($setup.Name) SHA256=$setupHash"
+
           $zip = Get-ChildItem -Path dist -Filter "HexHelper_v*_win64_portable.zip" | Select-Object -First 1
           if (-not $zip) { throw "Portable zip not found in dist/" }
           $hash = (Get-FileHash -Path $zip.FullName -Algorithm SHA256).Hash.ToLower()
           "$hash  $($zip.Name)" | Out-File -FilePath "$($zip.FullName).sha256" -Encoding ascii
           Write-Host "Built $($zip.Name) SHA256=$hash"
 
-      - name: Upload Windows Portable Artifact
+      - name: Upload Windows Setup EXE Artifact (no zip-in-zip)
         uses: actions/upload-artifact@v4
         with:
-          name: HexHelper-win64-portable-${{ steps.ver.outputs.version }}
+          name: HexHelper-Setup-win64-${{ steps.ver.outputs.version }}
           path: |
-            dist/HexHelper_v*_win64_portable.zip
-            dist/HexHelper_v*_win64_portable.zip.sha256
+            dist/HexHelper_Setup_v*_win64.exe
+            dist/HexHelper_Setup_v*_win64.exe.sha256
+          retention-days: 30
+
+      - name: Upload Windows Portable Folder Artifact (no zip-in-zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: HexHelper-Portable-win64-${{ steps.ver.outputs.version }}
+          path: dist/HexHelper
           retention-days: 30
 
       - name: Publish GitHub Release on tag push
@@ -116,6 +130,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/HexHelper_Setup_v*_win64.exe
+            dist/HexHelper_Setup_v*_win64.exe.sha256
             dist/HexHelper_v*_win64_portable.zip
             dist/HexHelper_v*_win64_portable.zip.sha256
           generate_release_notes: true

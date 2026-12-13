@@ -470,6 +470,8 @@ def _build_selection_lookup(game_data: dict[str, Any]) -> tuple[dict[str, str], 
 def _assign_team_premades(
     cards: list[PlayerScoutCard],
     game_ids_by_idx: list[set[int]],
+    *,
+    exclude_game_id: int = 0,
 ) -> tuple[list[PlayerScoutCard], list[list[PlayerScoutCard]]]:
     n = len(cards)
     parent = list(range(n))
@@ -488,13 +490,17 @@ def _assign_team_premades(
             else:
                 parent[ra] = rb
 
+    filtered_ids: list[set[int]] = [
+        (gids - {exclude_game_id}) if exclude_game_id > 0 else gids
+        for gids in game_ids_by_idx
+    ]
     for i in range(n):
-        if len(game_ids_by_idx[i]) < 2:
+        if len(filtered_ids[i]) < 2:
             continue
         for j in range(i + 1, n):
-            if len(game_ids_by_idx[j]) < 2:
+            if len(filtered_ids[j]) < 2:
                 continue
-            if len(game_ids_by_idx[i] & game_ids_by_idx[j]) >= 2:
+            if len(filtered_ids[i] & filtered_ids[j]) >= 2:
                 _union(i, j)
 
     comps: dict[int, list[int]] = defaultdict(list)
@@ -546,43 +552,39 @@ def _lookup_elo_entry(
     return False, 0
 
 
-def scout_lobby_readonly(
+def _resolve_my_puuid(lcu: LcuClient, my_puuid: str = "") -> str:
+    resolved = str(my_puuid or "").strip()
+    if resolved:
+        return resolved
+    get_curr = getattr(lcu, "get_current_summoner", None)
+    if callable(get_curr):
+        try:
+            curr = get_curr()
+            if isinstance(curr, dict):
+                return str(curr.get("puuid") or "").strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def _scout_teams_readonly(
     lcu: LcuClient,
     store: DataStore | None,
-    my_puuid: str = "",
+    team_one_raw: list[dict[str, Any]],
+    team_two_raw: list[dict[str, Any]],
+    *,
+    resolved_my_puuid: str = "",
+    sel_by_puuid: dict[str, str] | None = None,
+    sel_by_sid: dict[str, str] | None = None,
     pace_s: float = 0.08,
     elo_lookup: dict[str, dict[str, Any]] | None = None,
+    exclude_premade_game_id: int = 0,
 ) -> LobbyScoutSnapshot | None:
-    """Scout all 10 lobby players using strictly read-only LCU GET calls with graceful degradation."""
-    try:
-        session = lcu.get_gameflow_session()
-    except Exception as exc:
-        logger.debug("LobbyScout get_gameflow_session failed: %s", exc)
-        return None
-    if not isinstance(session, dict):
-        return None
-
-    game_data = session.get("gameData")
-    if not isinstance(game_data, dict):
-        return None
-
-    team_one_raw = [m for m in (game_data.get("teamOne") or []) if isinstance(m, dict)]
-    team_two_raw = [m for m in (game_data.get("teamTwo") or []) if isinstance(m, dict)]
     if not team_one_raw and not team_two_raw:
         return None
 
-    resolved_my_puuid = str(my_puuid or "").strip()
-    if not resolved_my_puuid:
-        get_curr = getattr(lcu, "get_current_summoner", None)
-        if callable(get_curr):
-            try:
-                curr = get_curr()
-                if isinstance(curr, dict):
-                    resolved_my_puuid = str(curr.get("puuid") or "").strip()
-            except Exception:
-                resolved_my_puuid = ""
-
-    sel_by_puuid, sel_by_sid = _build_selection_lookup(game_data)
+    sel_puuid = sel_by_puuid or {}
+    sel_sid = sel_by_sid or {}
     degraded_count = 0
     total_players = len(team_one_raw) + len(team_two_raw)
     scouted_idx = 0
@@ -595,9 +597,9 @@ def scout_lobby_readonly(
         cid_int = _safe_int(member.get("championId"), 0)
         champ_id = str(cid_int) if cid_int > 0 else ""
         if not champ_id and puuid:
-            champ_id = sel_by_puuid.get(puuid, "")
+            champ_id = sel_puuid.get(puuid, "")
         if not champ_id and member.get("summonerId") is not None:
-            champ_id = sel_by_sid.get(str(member.get("summonerId")).strip(), "")
+            champ_id = sel_sid.get(str(member.get("summonerId")).strip(), "")
         champ_name = _resolve_champion_name(champ_id, member, store)
 
         ranked_stats: dict[str, Any] | None = None
@@ -680,8 +682,12 @@ def scout_lobby_readonly(
         team_two_cards.append(c)
         team_two_gids.append(gids)
 
-    team_one_cards, team_one_premades = _assign_team_premades(team_one_cards, team_one_gids)
-    team_two_cards, team_two_premades = _assign_team_premades(team_two_cards, team_two_gids)
+    team_one_cards, team_one_premades = _assign_team_premades(
+        team_one_cards, team_one_gids, exclude_game_id=exclude_premade_game_id
+    )
+    team_two_cards, team_two_premades = _assign_team_premades(
+        team_two_cards, team_two_gids, exclude_game_id=exclude_premade_game_id
+    )
 
     local_on_team_two = bool(
         resolved_my_puuid and any(c.puuid == resolved_my_puuid for c in team_two_cards)
@@ -736,3 +742,164 @@ def scout_lobby_readonly(
         premade_notes=tuple(premade_notes_list),
         degraded_count=degraded_count,
     )
+
+
+def scout_lobby_readonly(
+    lcu: LcuClient,
+    store: DataStore | None,
+    my_puuid: str = "",
+    pace_s: float = 0.08,
+    elo_lookup: dict[str, dict[str, Any]] | None = None,
+) -> LobbyScoutSnapshot | None:
+    """Scout all 10 lobby players using strictly read-only LCU GET calls with graceful degradation."""
+    try:
+        session = lcu.get_gameflow_session()
+    except Exception as exc:
+        logger.debug("LobbyScout get_gameflow_session failed: %s", exc)
+        return None
+    if not isinstance(session, dict):
+        return None
+
+    game_data = session.get("gameData")
+    if not isinstance(game_data, dict):
+        return None
+
+    team_one_raw = [m for m in (game_data.get("teamOne") or []) if isinstance(m, dict)]
+    team_two_raw = [m for m in (game_data.get("teamTwo") or []) if isinstance(m, dict)]
+    if not team_one_raw and not team_two_raw:
+        return None
+
+    resolved_my_puuid = _resolve_my_puuid(lcu, my_puuid)
+    sel_by_puuid, sel_by_sid = _build_selection_lookup(game_data)
+    return _scout_teams_readonly(
+        lcu,
+        store,
+        team_one_raw,
+        team_two_raw,
+        resolved_my_puuid=resolved_my_puuid,
+        sel_by_puuid=sel_by_puuid,
+        sel_by_sid=sel_by_sid,
+        pace_s=pace_s,
+        elo_lookup=elo_lookup,
+    )
+
+
+def scout_last_match_readonly(
+    lcu: LcuClient,
+    store: DataStore | None,
+    my_puuid: str = "",
+    pace_s: float = 0.05,
+    elo_lookup: dict[str, dict[str, Any]] | None = None,
+) -> LobbyScoutSnapshot | None:
+    """Fallback read-only scout for the most recent completed match (10 players) when not in-game."""
+    resolved_my_puuid = _resolve_my_puuid(lcu, my_puuid)
+    if not resolved_my_puuid:
+        return None
+
+    get_hist = getattr(lcu, "get_match_history", None)
+    get_detail = getattr(lcu, "get_match_history_game_detail", None)
+    if not callable(get_hist) or not callable(get_detail):
+        return None
+
+    try:
+        games = get_hist(resolved_my_puuid, count=6)
+    except Exception as exc:
+        logger.debug("LobbyScout last-match history failed: %s", exc)
+        return None
+    if not isinstance(games, list) or not games:
+        return None
+
+    ordered = _order_games_newest_first([g for g in games if isinstance(g, dict)])
+    chosen_game: dict[str, Any] | None = None
+    for g in ordered:
+        qid = _safe_int(g.get("queueId"), 0)
+        mode_s = str(g.get("gameMode") or "").strip().upper()
+        if qid in ARAM_SCOUT_QUEUE_IDS or mode_s in ARAM_SCOUT_GAME_MODES:
+            chosen_game = g
+            break
+    if chosen_game is None and ordered:
+        chosen_game = ordered[0]
+    if chosen_game is None:
+        return None
+
+    game_id = _safe_int(chosen_game.get("gameId"), 0)
+    if game_id <= 0:
+        return None
+
+    try:
+        detail = get_detail(game_id)
+    except Exception as exc:
+        logger.debug("LobbyScout last-match detail failed: %s", exc)
+        return None
+    if not isinstance(detail, dict):
+        return None
+
+    ident_by_pid: dict[int, dict[str, Any]] = {}
+    for ident in detail.get("participantIdentities") or []:
+        if not isinstance(ident, dict):
+            continue
+        pid = _safe_int(ident.get("participantId"), 0)
+        player = ident.get("player")
+        if pid > 0 and isinstance(player, dict):
+            ident_by_pid[pid] = player
+
+    team_one_raw: list[dict[str, Any]] = []
+    team_two_raw: list[dict[str, Any]] = []
+    for part in detail.get("participants") or []:
+        if not isinstance(part, dict):
+            continue
+        pid = _safe_int(part.get("participantId"), 0)
+        player = ident_by_pid.get(pid, {})
+        member = {
+            "puuid": str(player.get("puuid") or part.get("puuid") or "").strip(),
+            "summonerName": str(
+                player.get("gameName")
+                or player.get("summonerName")
+                or part.get("summonerName")
+                or ""
+            ).strip(),
+            "summonerId": player.get("summonerId"),
+            "championId": _safe_int(part.get("championId"), 0),
+        }
+        tid = _safe_int(part.get("teamId"), 0)
+        if tid == 200:
+            team_two_raw.append(member)
+        else:
+            team_one_raw.append(member)
+
+    if not team_one_raw and not team_two_raw:
+        return None
+
+    return _scout_teams_readonly(
+        lcu,
+        store,
+        team_one_raw,
+        team_two_raw,
+        resolved_my_puuid=resolved_my_puuid,
+        pace_s=pace_s,
+        elo_lookup=elo_lookup,
+        exclude_premade_game_id=game_id,
+    )
+
+
+def scout_active_or_last_match_readonly(
+    lcu: LcuClient,
+    store: DataStore | None,
+    my_puuid: str = "",
+    pace_s: float = 0.05,
+    elo_lookup: dict[str, dict[str, Any]] | None = None,
+) -> tuple[LobbyScoutSnapshot | None, str]:
+    """Scout active game if in-game, else fall back to the most recent completed match.
+
+    Returns ``(snapshot, source)`` where ``source`` is ``"live"``, ``"champ_select"``,
+    ``"last_match"``, or ``"empty"``.
+    """
+    live = scout_lobby_readonly(lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup)
+    if live is not None and len(live.enemy_team) > 0:
+        return live, "live"
+    if live is not None and len(live.my_team) > 0:
+        return live, "champ_select"
+    last = scout_last_match_readonly(lcu, store, my_puuid=my_puuid, pace_s=pace_s, elo_lookup=elo_lookup)
+    if last is not None:
+        return last, "last_match"
+    return None, "empty"

@@ -273,7 +273,7 @@ class EdgeBuildDrawer(QWidget):
     _QWIDGETSIZE_MAX = 16777215
     BRIEF_AUTO_COLLAPSE_MS = 20_000
     BRIEF_KEEPALIVE_S = 90.0
-    COACH_PEEK_AUTO_COLLAPSE_MS = 12_000
+    COACH_PEEK_AUTO_COLLAPSE_MS = 6_000
     AUTO_COLLAPSE_DEFER_MS = 3_000
     QUICK_CONFIRM_HIGH_CONF_MS = 15_000
     QUICK_CONFIRM_LOW_CONF_MS = 35_000
@@ -601,8 +601,8 @@ class EdgeBuildDrawer(QWidget):
         )
         self.mode_badge_lbl.setToolTip("当前对局已自动切换至对应大数据胜率表")
         self.mode_badge_lbl.hide()
-        self.coach_btn = HextechActionButton("F6", variant="cyan", pointed_right=True, height=24)
-        self.coach_btn.setMinimumWidth(46)
+        self.coach_btn = HextechActionButton("F6", variant="cyan", pointed_right=True, height=20)
+        self.coach_btn.setMinimumWidth(36)
         self.coach_btn.setToolTip("立即呼叫 AI 参谋刷新 (F6)")
         self.coach_btn.clicked.connect(self._handle_call_coach)
         self.collapse_btn = HextechActionButton("收起", variant="gold", height=24)
@@ -630,7 +630,6 @@ class EdgeBuildDrawer(QWidget):
         hdr.addWidget(self.gold_lbl)
         hdr.addWidget(self.mode_badge_lbl)
         hdr.addStretch(1)
-        hdr.addWidget(self.coach_btn)
         hdr.addWidget(self.collapse_btn)
         hdr.addWidget(self.settings_menu_btn)
         hdr.addWidget(self.close_btn)
@@ -1122,12 +1121,13 @@ class EdgeBuildDrawer(QWidget):
         self.coach_status_lbl.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-weight: bold; font-size: 10px;")
         self.threat_lbl = QLabel("敌情监测中")
         self.threat_lbl.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 10px;")
+        self.threat_lbl.hide()
         self.coach_time_lbl = QLabel("")
         self.coach_time_lbl.setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 10px;")
         coach_top.addWidget(self.coach_status_lbl)
         coach_top.addStretch(1)
-        coach_top.addWidget(self.threat_lbl)
         coach_top.addWidget(self.coach_time_lbl)
+        coach_top.addWidget(self.coach_btn)
         coach_lay.addLayout(coach_top)
 
         # Commercial compact Auto/A/B tier segmented pill + live credit badge row (prevents crowding threat_lbl)
@@ -1665,9 +1665,9 @@ class EdgeBuildDrawer(QWidget):
             f"font-size: {m.font_px(9)}px; font-weight: bold;"
         )
         self.coach_btn.set_scaled_metrics(
-            height=m.px(24, floor=20),
-            min_width=m.px(42, floor=38),
-            font_pt=m.pt(10),
+            height=m.px(20, floor=18),
+            min_width=m.px(34, floor=30),
+            font_pt=m.pt(9),
         )
         btn_sq = m.px(20, floor=18)
         self.settings_menu_btn.setFixedSize(btn_sq, btn_sq)
@@ -5148,8 +5148,8 @@ class EdgeBuildDrawer(QWidget):
         eff_buy_chars = max(46, buy_chars * 2 + 4)
         boots_chars = max(10, int((norm_w - 135.0) / 12.0))
         threat_chars = max(12, int((norm_w - 125.0) / 11.5))
-        coach_tip_chars = min(18, max(14, int((norm_w - 52.0) / 11.5)))
-        coach_sum_chars = min(24, max(18, int((norm_w - 40.0) / 10.5)))
+        coach_tip_chars = min(16, max(12, int((norm_w - 52.0) / 12.0)))
+        coach_sum_chars = min(20, max(16, int((norm_w - 40.0) / 11.5)))
         self.next_source_lbl.setVisible(eff_w >= 312)
 
         swap_rec = _extract_recommended_swap(plan)

@@ -73,6 +73,7 @@ from hex_helper.data.provider import DatasetDescriptor
 from hex_helper.data.special_builds import SpecialAugmentBuild, get_special_augment_db
 from hex_helper.data.store import DataStore
 from hex_helper.edition import APP_VERSION, is_commercial_edition
+from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
 from hex_helper.game.lol_locator import clear_locator_cache, detect_primary_lol_install, validate_lol_install_dir
 from hex_helper.setup.preflight import check_locale_ocr_readiness, trigger_install_ocr_pack
 from hex_helper.scoring.build_synergy import normalize_item_id
@@ -122,7 +123,7 @@ from hex_helper.ui.theme import (
 from hex_helper.ui.win32_window import UiBridgeInvoker
 
 
-def _circular_icon(path_str: str, size: int = 62, border_hex: str = "#C8AA6E") -> QPixmap:
+def _circular_icon(path_str: str, size: int = 62, border_hex: str = "#38BDF8") -> QPixmap:
     src = QPixmap(path_str)
     if src.isNull():
         return QPixmap()
@@ -136,36 +137,28 @@ def _circular_icon(path_str: str, size: int = 62, border_hex: str = "#C8AA6E") -
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     clip = QPainterPath()
-    clip.addEllipse(QRectF(2, 2, size - 4, size - 4))
+    clip.addEllipse(QRectF(1.5, 1.5, size - 3.0, size - 3.0))
     p.setClipPath(clip)
     p.drawPixmap(0, 0, scaled)
     p.setClipping(False)
-    # Double metallic gold bevel ring
+    # Crisp modern subtle ring
     ring = QLinearGradient(0, 0, size, size)
-    ring.setColorAt(0.0, QColor("#F0E6D2"))
-    ring.setColorAt(0.45, QColor(border_hex))
-    ring.setColorAt(1.0, QColor("#785A28"))
-    p.setPen(QPen(QBrush(ring), 2.4))
-    p.drawEllipse(QRectF(2, 2, size - 4, size - 4))
+    ring.setColorAt(0.0, QColor(border_hex))
+    ring.setColorAt(1.0, QColor("#1E293B"))
+    p.setPen(QPen(QBrush(ring), 1.8))
+    p.drawEllipse(QRectF(1.5, 1.5, size - 3.0, size - 3.0))
     p.end()
     return out
 
 
 class _HextechCanvasWidget(QWidget):
-    """Paints the LoL V16.23 deep slate-blue radial aura into a cached QPixmap for 0.2ms zero-lag blits."""
+    """Paints a modern obsidian-slate dark glass backdrop into a cached QPixmap for 0.2ms blits."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._bg_cache: QPixmap | None = None
-        self._motes = (
-            (0.28, 0.24, 1.5, 48),
-            (0.44, 0.18, 1.8, 56),
-            (0.62, 0.30, 1.4, 44),
-            (0.76, 0.22, 1.6, 52),
-            (0.54, 0.42, 1.3, 38),
-            (0.84, 0.48, 1.5, 42),
-        )
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         self._bg_cache = None
@@ -178,33 +171,37 @@ class _HextechCanvasWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         bg = QLinearGradient(0.0, 0.0, 0.0, float(h))
-        bg.setColorAt(0.0, QColor("#040E1A"))
-        bg.setColorAt(0.40, QColor("#09192D"))
-        bg.setColorAt(1.0, QColor("#020810"))
+        bg.setColorAt(0.0, QColor("#0B1120"))
+        bg.setColorAt(0.45, QColor("#0F172A"))
+        bg.setColorAt(1.0, QColor("#070B14"))
         p.fillRect(0, 0, w, h, QBrush(bg))
 
-        glow = QRadialGradient(QPointF(w * 0.55, h * 0.30), max(w, h) * 0.46)
-        glow.setColorAt(0.0, QColor(14, 160, 188, 46))
-        glow.setColorAt(0.45, QColor(10, 52, 86, 24))
-        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillRect(0, 0, w, h, QBrush(glow))
+        # Subtle modern ambient cool-teal & indigo corner wash
+        glow_teal = QRadialGradient(QPointF(w * 0.18, h * 0.12), max(w, h) * 0.42)
+        glow_teal.setColorAt(0.0, QColor(20, 184, 166, 26))
+        glow_teal.setColorAt(0.55, QColor(14, 116, 144, 10))
+        glow_teal.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(0, 0, w, h, QBrush(glow_teal))
 
-        p.setPen(Qt.PenStyle.NoPen)
-        for mx, my, radius, alpha in self._motes:
-            p.setBrush(QColor(200, 170, 110, alpha))
-            p.drawEllipse(QPointF(w * mx, h * my), radius, radius)
+        glow_indigo = QRadialGradient(QPointF(w * 0.84, h * 0.24), max(w, h) * 0.44)
+        glow_indigo.setColorAt(0.0, QColor(56, 189, 248, 22))
+        glow_indigo.setColorAt(0.55, QColor(99, 102, 241, 10))
+        glow_indigo.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(0, 0, w, h, QBrush(glow_indigo))
 
-        p.setPen(QPen(QColor("#463714"), 1.0))
+        # Crisp translucent outer window hairline
+        p.setPen(QPen(QColor(148, 163, 184, 48), 1.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0))
 
-        top_gold = QLinearGradient(0.0, 0.0, float(w), 0.0)
-        top_gold.setColorAt(0.0, QColor("#463714"))
-        top_gold.setColorAt(0.22, QColor("#C8AA6E"))
-        top_gold.setColorAt(0.50, QColor("#F0E6D2"))
-        top_gold.setColorAt(0.78, QColor("#C89B3C"))
-        top_gold.setColorAt(1.0, QColor("#463714"))
-        p.fillRect(QRectF(0.0, 0.0, float(w), 2.0), QBrush(top_gold))
+        # Subtle top cyan-to-sky 1.5px accent hairline
+        top_accent = QLinearGradient(0.0, 0.0, float(w), 0.0)
+        top_accent.setColorAt(0.0, QColor(45, 212, 191, 0))
+        top_accent.setColorAt(0.25, QColor(45, 212, 191, 165))
+        top_accent.setColorAt(0.50, QColor(56, 189, 248, 210))
+        top_accent.setColorAt(0.75, QColor(99, 102, 241, 140))
+        top_accent.setColorAt(1.0, QColor(56, 189, 248, 0))
+        p.fillRect(QRectF(0.0, 0.0, float(w), 1.5), QBrush(top_accent))
         p.end()
         self._bg_cache = pm
         return pm
@@ -327,9 +324,9 @@ class HextechDevLabBadge(QPushButton):
 
 
 class LookupWindow(QWidget):
-    """Frameless LoL V16.23 Client-inspired main window with custom Hextech controls, fonts & animations."""
+    """Modern dark-glass frameless desktop companion window for ARAM: Mayhem."""
 
-    _TAB_NAMES: tuple[str, ...] = ("英雄速查", "特殊流派库", "对局与参谋", "设置与诊断")
+    _TAB_NAMES: tuple[str, ...] = ("英雄速查", "流派库", "对局参谋", "设置诊断", "十人隐藏分")
     devlab_badge_clicked = Signal()
 
     def __init__(
@@ -358,6 +355,7 @@ class LookupWindow(QWidget):
         on_open_feedback: Callable[[], None] | None = None,
         on_open_community_group: Callable[[], None] | None = None,
         on_reset_overlay_sizes: Callable[[], None] | None = None,
+        on_refresh_lobby_scout: Callable[[], None] | None = None,
         *,
         devlab_active: bool = False,
         on_devlab_badge_clicked: Callable[[], None] | None = None,
@@ -395,6 +393,7 @@ class LookupWindow(QWidget):
         self._on_open_feedback = on_open_feedback
         self._on_open_community_group = on_open_community_group
         self._on_reset_overlay_sizes = on_reset_overlay_sizes
+        self._on_refresh_lobby_scout = on_refresh_lobby_scout
         self._on_devlab_badge_clicked = on_devlab_badge_clicked
         self._on_search_settled = on_search_settled
         self._on_tab_changed = on_tab_changed
@@ -445,6 +444,12 @@ class LookupWindow(QWidget):
         self._closed: bool = False
         self._account_username: str | None = None
         self._account_wallet: dict[str, Any] | None = None
+        self._lobby_scout_snapshot: LobbyScoutSnapshot | None = None
+        self._lobby_scout_source: str = ""
+        self._lobby_scout_loading: bool = False
+        self._lobby_scout_error: str = ""
+        self._scout_icon_cache: dict[str, QPixmap] = {}
+        self._fetching_scout_icons: set[str] = set()
 
         # Dev-only references (kept None in commercial mode so zero API/proxy widgets exist)
         self.gemini_config_card = None
@@ -492,34 +497,142 @@ class LookupWindow(QWidget):
         self.setStyleSheet(
             BASE_OVERLAY_QSS
             + """
+            QLabel {
+                color: #E2E8F0;
+            }
+            QLineEdit, QComboBox {
+                background-color: rgba(15, 23, 42, 230);
+                border: 1px solid rgba(148, 163, 184, 52);
+                border-radius: 8px;
+                padding: 4px 10px;
+                color: #F8FAFC;
+                selection-background-color: #0E7490;
+            }
+            QLineEdit:hover, QComboBox:hover {
+                border: 1px solid rgba(148, 163, 184, 96);
+            }
+            QLineEdit:focus, QComboBox:focus {
+                border: 1px solid #2DD4BF;
+                background-color: rgba(15, 27, 46, 245);
+            }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                border-left: 1px solid rgba(148, 163, 184, 34);
+                background-color: rgba(30, 41, 59, 175);
+                border-top-right-radius: 8px;
+                border-bottom-right-radius: 8px;
+                width: 24px;
+            }
+            QComboBox::down-arrow {
+                width: 6px;
+                height: 6px;
+                background-color: #94A3B8;
+                border: none;
+                border-radius: 3px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #0F172A;
+                border: 1px solid rgba(148, 163, 184, 65);
+                border-radius: 8px;
+                color: #F1F5F9;
+                selection-background-color: rgba(20, 184, 166, 65);
+                selection-color: #FFFFFF;
+                padding: 4px;
+            }
+            QCheckBox {
+                color: #E2E8F0;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+                border: 1px solid rgba(148, 163, 184, 88);
+                background-color: rgba(15, 23, 42, 235);
+                border-radius: 4px;
+            }
+            QCheckBox::indicator:hover {
+                border-color: #2DD4BF;
+            }
+            QCheckBox::indicator:checked {
+                border: 1px solid #2DD4BF;
+                background-color: #0D9488;
+            }
+            QPushButton#WinCtrlBtn {
+                background-color: rgba(30, 41, 59, 120);
+                border: 1px solid rgba(148, 163, 184, 32);
+                border-radius: 7px;
+                color: #94A3B8;
+                font-size: 13px;
+                font-weight: bold;
+            }
+            QPushButton#WinCtrlBtn:hover {
+                background-color: rgba(51, 65, 85, 210);
+                border-color: rgba(148, 163, 184, 85);
+                color: #F8FAFC;
+            }
+            QPushButton#WinCloseBtn {
+                background-color: rgba(30, 41, 59, 120);
+                border: 1px solid rgba(148, 163, 184, 32);
+                border-radius: 7px;
+                color: #94A3B8;
+                font-size: 14px;
+                font-weight: bold;
+            }
+            QPushButton#WinCloseBtn:hover {
+                background-color: rgba(225, 29, 72, 190);
+                border-color: rgba(251, 113, 133, 180);
+                color: #FFFFFF;
+            }
             QListWidget {
-                background-color: rgba(1, 10, 19, 222);
-                border: 1px solid #463714;
-                border-radius: 2px;
+                background-color: rgba(13, 21, 36, 228);
+                border: 1px solid rgba(148, 163, 184, 38);
+                border-radius: 10px;
+                padding: 4px;
                 outline: 0;
             }
             QListWidget::item {
-                padding: 7px 10px;
-                border-bottom: 1px solid rgba(70, 55, 20, 75);
-                color: #F0E6D2;
+                padding: 8px 10px;
+                margin: 1px 0px;
+                border-radius: 7px;
+                border: 1px solid transparent;
+                color: #CBD5E1;
             }
             QListWidget::item:hover {
-                background-color: rgba(18, 40, 62, 215);
+                background-color: rgba(30, 41, 59, 195);
+                color: #F8FAFC;
             }
             QListWidget::item:selected {
-                background-color: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:0,
-                    stop:0 rgba(200, 170, 110, 55),
-                    stop:1 rgba(12, 34, 54, 230)
-                );
-                border-left: 3px solid #C8AA6E;
+                background-color: rgba(20, 184, 166, 38);
+                border: 1px solid rgba(45, 212, 191, 110);
                 color: #FFFFFF;
             }
             QTextEdit {
-                background-color: rgba(1, 10, 19, 220);
-                border: 1px solid #463714;
-                border-radius: 2px;
-                color: #F0E6D2;
+                background-color: rgba(10, 16, 29, 232);
+                border: 1px solid rgba(148, 163, 184, 36);
+                border-radius: 8px;
+                padding: 6px;
+                color: #CBD5E1;
+            }
+            QScrollBar:vertical {
+                width: 6px;
+                background: transparent;
+                border: none;
+                margin: 2px 0px;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(100, 116, 139, 125);
+                border-radius: 3px;
+                min-height: 28px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: rgba(148, 163, 184, 195);
+            }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+                background: transparent;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
             }
             """
         )
@@ -533,32 +646,29 @@ class LookupWindow(QWidget):
         root.setContentsMargins(1, 2, 1, 1)
         root.setSpacing(0)
 
-        # === 1. Authentic LoL Client Top Navigation Bar ===
+        # === 1. Sleek Modern Top Navigation Bar ===
         self.topbar = QFrame()
-        self.topbar.setFixedHeight(66)
+        self.topbar.setFixedHeight(60)
         self.topbar.setStyleSheet(
-            "QFrame { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(3, 12, 22, 240), stop:1 rgba(1, 10, 19, 230)); "
-            "border-bottom: 1px solid rgba(120, 90, 40, 165); }"
+            "QFrame { background-color: rgba(11, 17, 32, 236); "
+            "border-bottom: 1px solid rgba(148, 163, 184, 28); }"
         )
         tb = QHBoxLayout(self.topbar)
         tb.setContentsMargins(14, 0, 12, 0)
         tb.setSpacing(6)
 
-        # Authentic custom-painted LoL Hextech chevron button (toggles in-game Edge Drawer)
         self.play_btn = HextechPlayButton("局内浮窗")
-        self.play_btn.setToolTip("点击展开 / 收起局内右侧出装与参谋悬浮抽屉 (F3)")
+        self.play_btn.setToolTip("点击展开 / 收起局内右侧悬浮抽屉 (F3)")
         self.play_btn.clicked.connect(lambda: self._on_toggle_drawer and self._on_toggle_drawer())
-        tb.addWidget(self.play_btn)
-        tb.addSpacing(10)
+        tb.addWidget(self.play_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        tb.addSpacing(8)
 
-        # Sculpted LoL Nav Tabs with top golden spotlight cone
         self.nav_btns: list[HextechNavButton] = []
         for idx, label in enumerate(self._TAB_NAMES):
             btn = HextechNavButton(label, active=(idx == 0))
             btn.clicked.connect(lambda _=False, i=idx: self._switch_page(i))
             self.nav_btns.append(btn)
-            tb.addWidget(btn)
+            tb.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         tb.addStretch(1)
 
@@ -567,54 +677,54 @@ class LookupWindow(QWidget):
             self.devlab_badge.clicked.connect(self._handle_devlab_badge_clicked)
             tb.addWidget(self.devlab_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # Right Summoner-Card Live Status Box (clickable to jump to AI Coach / Claim 450 / Recharge)
+        # Right Status Pill (clickable to jump to AI Coach / Account page)
         self.status_box = HextechPulseFrame()
         self.status_box.setObjectName("TopStatusBox")
         self.status_box.setCursor(Qt.CursorShape.PointingHandCursor)
         self.status_box.setToolTip("点击前往对局参谋 / 账号状态页")
         self.status_box.setStyleSheet(
-            "QFrame#TopStatusBox { background-color: rgba(7, 17, 32, 195); "
-            "border-left: 1px solid rgba(120, 90, 40, 140); border-radius: 2px; }"
-            "QFrame#TopStatusBox:hover { background-color: rgba(12, 30, 48, 225); "
-            "border-left: 1px solid #C8AA6E; }"
+            "QFrame#TopStatusBox { background-color: rgba(18, 27, 46, 225); "
+            "border: 1px solid rgba(148, 163, 184, 38); border-radius: 9px; }"
+            "QFrame#TopStatusBox:hover { background-color: rgba(24, 37, 62, 240); "
+            "border: 1px solid rgba(45, 212, 191, 130); }"
         )
         self.status_box.mousePressEvent = lambda ev: self._on_status_box_clicked(ev)  # type: ignore[method-assign]
         sb_lay = QVBoxLayout(self.status_box)
-        sb_lay.setContentsMargins(10, 6, 10, 6)
-        sb_lay.setSpacing(2)
+        sb_lay.setContentsMargins(10, 5, 10, 5)
+        sb_lay.setSpacing(1)
         self.status_title_lbl = QLabel("HEXHELPER · 26.23")
-        self.status_title_lbl.setFont(latin_serif_font(10, bold=True, letter_spacing=1.2))
-        self.status_title_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        self.status_title_lbl.setFont(display_font(9, bold=True, letter_spacing=0.8))
+        self.status_title_lbl.setStyleSheet("border: none; background: transparent; color: #F1F5F9;")
         self.coach_badge_lbl = QLabel(
-            "◇ 领 450 积分体验 · 点击登录" if self._commercial else "● 本地 5ms 引擎运行中"
+            "领 450 积分体验 · 点击登录" if self._commercial else "● 本地 5ms 引擎运行中"
         )
-        self.coach_badge_lbl.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 11px;")
+        self.coach_badge_lbl.setStyleSheet("border: none; background: transparent; color: #2DD4BF; font-size: 11px;")
         sb_lay.addWidget(self.status_title_lbl)
         sb_lay.addWidget(self.coach_badge_lbl)
-        tb.addWidget(self.status_box)
+        tb.addWidget(self.status_box, 0, Qt.AlignmentFlag.AlignVCenter)
 
         min_btn = QPushButton("—")
         min_btn.setObjectName("WinCtrlBtn")
-        min_btn.setFixedSize(30, 30)
+        min_btn.setFixedSize(28, 28)
         min_btn.clicked.connect(self.showMinimized)
         close_btn = QPushButton("×")
-        close_btn.setObjectName("WinCtrlBtn")
-        close_btn.setFixedSize(30, 30)
+        close_btn.setObjectName("WinCloseBtn")
+        close_btn.setFixedSize(28, 28)
         close_btn.setToolTip("最小化到托盘")
         close_btn.clicked.connect(self.hide)
-        tb.addWidget(min_btn)
-        tb.addWidget(close_btn)
+        tb.addWidget(min_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        tb.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(self.topbar)
 
-        # === 2. Sub-Nav Bar with Custom Painted Diamond Selectors ===
+        # === 2. Modern Segmented Mode Sub-Bar ===
         subbar = QFrame()
-        subbar.setFixedHeight(38)
+        subbar.setFixedHeight(40)
         subbar.setStyleSheet(
-            "QFrame { background-color: rgba(4, 12, 23, 185); border-bottom: 1px solid rgba(70, 55, 20, 125); }"
+            "QFrame { background-color: rgba(13, 20, 36, 195); border-bottom: 1px solid rgba(148, 163, 184, 22); }"
         )
         sb = QHBoxLayout(subbar)
-        sb.setContentsMargins(18, 0, 16, 0)
-        sb.setSpacing(18)
+        sb.setContentsMargins(16, 0, 14, 0)
+        sb.setSpacing(8)
 
         self.mode_normal_btn = HextechModeTab("26.23 常规模式", active=True)
         self.mode_normal_btn.clicked.connect(lambda: self._trigger_mode_switch(self._normal_patch, "normal", ""))
@@ -624,23 +734,23 @@ class LookupWindow(QWidget):
         self.mode_high_btn.clicked.connect(lambda: self._trigger_mode_switch(self._high_band_patch, "normal", "high"))
 
         self.status_lbl = QLabel("数据加载中...")
-        self.status_lbl.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 11px;")
+        self.status_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 11px;")
 
         self.recap_btn = QPushButton("🏆 战报卡")
-        self.recap_btn.setFixedHeight(24)
+        self.recap_btn.setFixedHeight(26)
         self.recap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.recap_btn.clicked.connect(self._handle_recap_clicked)
         self.set_recap_available(False)
 
         self.recap_settings_btn = QPushButton("⚙")
-        self.recap_settings_btn.setFixedSize(24, 24)
+        self.recap_settings_btn.setFixedSize(26, 26)
         self.recap_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.recap_settings_btn.setToolTip("自定义战报卡显示项与清晰度")
         self.recap_settings_btn.setStyleSheet(
-            "QPushButton { background-color: rgba(10, 22, 38, 220); border: 1px solid #785A28; "
-            "border-radius: 2px; padding: 0px; color: #C8AA6E; font-size: 12px; font-weight: bold; }"
-            "QPushButton:hover { border-color: #0AC8B9; color: #F0E6D2; background-color: rgba(12, 34, 52, 236); }"
-            "QPushButton:pressed { background-color: rgba(8, 24, 40, 245); border-color: #F0E6D2; }"
+            "QPushButton { background-color: rgba(24, 34, 54, 210); border: 1px solid rgba(148, 163, 184, 48); "
+            "border-radius: 6px; padding: 0px; color: #94A3B8; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { border-color: #2DD4BF; color: #F8FAFC; background-color: rgba(30, 48, 72, 236); }"
+            "QPushButton:pressed { background-color: rgba(15, 28, 46, 245); border-color: #5EEAD4; }"
         )
         self.recap_settings_btn.clicked.connect(self._handle_recap_settings_clicked)
 
@@ -648,7 +758,7 @@ class LookupWindow(QWidget):
         recap_group.setStyleSheet("background: transparent; border: none;")
         rg_lay = QHBoxLayout(recap_group)
         rg_lay.setContentsMargins(0, 0, 0, 0)
-        rg_lay.setSpacing(3)
+        rg_lay.setSpacing(4)
         rg_lay.addWidget(self.recap_btn)
         rg_lay.addWidget(self.recap_settings_btn)
 
@@ -669,39 +779,39 @@ class LookupWindow(QWidget):
         self._build_special_builds_page()
         self._build_coach_page()
         self._build_settings_page()
+        self._build_lobby_scout_page()
 
-        # === 4. Bottom LoL Client Footer Bar with Double-Bevel Metallic Buttons ===
+        # === 4. Clean Modern Footer Action Bar ===
         footer = QFrame()
         footer.setFixedHeight(48)
         footer.setStyleSheet(
-            "QFrame { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(2, 10, 20, 236), stop:1 rgba(1, 7, 14, 245)); "
-            "border-top: 1px solid rgba(120, 90, 40, 155); }"
+            "QFrame { background-color: rgba(9, 14, 24, 242); "
+            "border-top: 1px solid rgba(148, 163, 184, 26); }"
         )
         fl = QHBoxLayout(footer)
         fl.setContentsMargins(16, 6, 12, 6)
-        fl.setSpacing(10)
+        fl.setSpacing(8)
 
-        self.cal_btn = HextechActionButton("校准三选一 F8", variant="gold", height=34)
+        self.cal_btn = HextechActionButton("校准三选一 F8", variant="gold", height=32)
         self.cal_btn.clicked.connect(lambda: self._on_open_calibration and self._on_open_calibration())
-        sync_btn = HextechActionButton("同步最新数据", variant="gold", height=34)
+        sync_btn = HextechActionButton("同步最新数据", variant="gold", height=32)
         sync_btn.clicked.connect(lambda: self._on_sync_now and self._on_sync_now())
-        self.feedback_btn = HextechActionButton("问题反馈", variant="gold", height=34)
+        self.feedback_btn = HextechActionButton("问题反馈", variant="gold", height=32)
         self.feedback_btn.setToolTip("遇到识别异常或报错？点击一键反馈并附带最近 20 局脱敏运行日志")
         self.feedback_btn.clicked.connect(lambda: self._on_open_feedback and self._on_open_feedback())
         if self._commercial:
-            self.community_group_btn = HextechActionButton("玩家交流群", variant="gold", height=34)
+            self.community_group_btn = HextechActionButton("玩家交流群", variant="gold", height=32)
             self.community_group_btn.setToolTip("付费用户可解锁官方玩家交流群（点击查看说明）")
             self.community_group_btn.clicked.connect(
                 lambda: self._on_open_community_group and self._on_open_community_group()
             )
-        self.footer_coach_btn = HextechActionButton("呼叫参谋推演 F6", variant="cyan", pointed_right=True, height=34)
-        self.footer_coach_btn.setMinimumWidth(172)
+        self.footer_coach_btn = HextechActionButton("呼叫参谋推演 F6", variant="cyan", pointed_right=True, height=32)
+        self.footer_coach_btn.setMinimumWidth(156)
         self.footer_coach_btn.clicked.connect(lambda: self._on_test_coach and self._on_test_coach())
 
         self.version_lbl = QLabel(f"v{APP_VERSION} · 26.23")
-        self.version_lbl.setFont(latin_serif_font(9, bold=True, letter_spacing=1.5))
-        self.version_lbl.setStyleSheet("border: none; background: transparent; color: #5B5A56;")
+        self.version_lbl.setFont(display_font(9, bold=True, letter_spacing=0.6))
+        self.version_lbl.setStyleSheet("border: none; background: transparent; color: #64748B;")
         grip = QSizeGrip(self)
         grip.setFixedSize(14, 14)
 
@@ -712,7 +822,7 @@ class LookupWindow(QWidget):
             fl.addWidget(self.community_group_btn)
         fl.addStretch(1)
         fl.addWidget(self.footer_coach_btn)
-        fl.addSpacing(14)
+        fl.addSpacing(12)
         fl.addWidget(self.version_lbl)
         fl.addWidget(grip)
         root.addWidget(footer)
@@ -720,7 +830,7 @@ class LookupWindow(QWidget):
         self.footer_disclaimer_bar = QFrame()
         self.footer_disclaimer_bar.setFixedHeight(20)
         self.footer_disclaimer_bar.setStyleSheet(
-            "QFrame { background-color: #020810; border-top: 1px solid rgba(120, 90, 40, 85); }"
+            "QFrame { background-color: #070B14; border-top: 1px solid rgba(148, 163, 184, 18); }"
         )
         fdl = QHBoxLayout(self.footer_disclaimer_bar)
         fdl.setContentsMargins(16, 0, 16, 0)
@@ -894,11 +1004,11 @@ class LookupWindow(QWidget):
         left_col = QVBoxLayout()
         left_col.setSpacing(8)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("◇ 搜索英雄（中文名 / 称号）...")
-        self.search_edit.setFixedHeight(34)
+        self.search_edit.setPlaceholderText("搜索英雄（中文名 / 称号）...")
+        self.search_edit.setFixedHeight(36)
         self.search_edit.textChanged.connect(self._filter_heroes)
         self.hero_list = QListWidget()
-        self.hero_list.setFixedWidth(238)
+        self.hero_list.setFixedWidth(242)
         self.hero_list.currentItemChanged.connect(self._on_hero_selected)
         attach_hextech_shadow(self.hero_list, blur_radius=16.0, y_offset=4.0)
         left_col.addWidget(self.search_edit)
@@ -917,10 +1027,10 @@ class LookupWindow(QWidget):
         self.detail_scroll.setWidget(self.detail_container)
         lay.addWidget(self.detail_scroll, 1)
 
-        placeholder = QLabel("◇ 请在左侧选择一名英雄查看 26.23 海克斯梯度与三件套路线")
+        placeholder = QLabel("请在左侧选择一名英雄查看海克斯梯度与核心三件套")
         placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        placeholder.setFont(display_font(12, bold=False, letter_spacing=1.2))
-        placeholder.setStyleSheet("color: #A09B8C; padding: 60px;")
+        placeholder.setFont(display_font(12, bold=False, letter_spacing=0.6))
+        placeholder.setStyleSheet("color: #64748B; padding: 60px;")
         self.detail_lay.addWidget(placeholder)
 
         self.hero_locked_card, self._hero_locked_desc_lbl, self._hero_locked_action_btn = (
@@ -1005,15 +1115,15 @@ class LookupWindow(QWidget):
         self.sp_items_lbl = QLabel("")
         self.sp_items_lbl.setWordWrap(True)
         self.sp_items_lbl.setStyleSheet(
-            "background-color: rgba(1, 10, 19, 195); border: 1px solid #C89B3C; "
-            "border-radius: 2px; padding: 8px 12px; color: #FDE68A; font-size: 12px; font-weight: bold;"
+            "background-color: rgba(15, 23, 42, 220); border: 1px solid rgba(251, 191, 36, 95); "
+            "border-radius: 8px; padding: 8px 12px; color: #FDE68A; font-size: 12px; font-weight: bold;"
         )
 
         self.sp_avoid_lbl = QLabel("")
         self.sp_avoid_lbl.setWordWrap(True)
         self.sp_avoid_lbl.setStyleSheet(
-            "background-color: rgba(10, 28, 44, 190); border: 1px solid #0397AB; "
-            "border-radius: 2px; padding: 8px 12px; color: #F0E6D2; font-size: 12px;"
+            "background-color: rgba(15, 28, 46, 210); border: 1px solid rgba(56, 189, 248, 85); "
+            "border-radius: 8px; padding: 8px 12px; color: #E2E8F0; font-size: 12px;"
         )
 
         self.sp_tip_lbl = QLabel("")
@@ -1075,14 +1185,14 @@ class LookupWindow(QWidget):
         for c, btn in self._special_cat_btns.items():
             if c == cat:
                 btn.setStyleSheet(
-                    "QPushButton { background-color: rgba(10, 200, 185, 55); border: 1px solid #0AC8B9; "
-                    "color: #F0E6D2; font-size: 11px; font-weight: bold; padding: 0px 4px; border-radius: 2px; }"
+                    "QPushButton { background-color: rgba(20, 184, 166, 48); border: 1px solid #2DD4BF; "
+                    "color: #F8FAFC; font-size: 11px; font-weight: bold; padding: 0px 6px; border-radius: 6px; }"
                 )
             else:
                 btn.setStyleSheet(
-                    "QPushButton { background-color: rgba(8, 18, 32, 195); border: 1px solid #463714; "
-                    "color: #A09B8C; font-size: 11px; padding: 0px 4px; border-radius: 2px; }"
-                    "QPushButton:hover { border-color: #C8AA6E; color: #F0E6D2; }"
+                    "QPushButton { background-color: rgba(15, 23, 42, 215); border: 1px solid rgba(148, 163, 184, 42); "
+                    "color: #94A3B8; font-size: 11px; padding: 0px 6px; border-radius: 6px; }"
+                    "QPushButton:hover { border-color: rgba(56, 189, 248, 130); color: #F8FAFC; }"
                 )
         self._filter_special_list(self.special_search.text())
 
@@ -1171,10 +1281,10 @@ class LookupWindow(QWidget):
                 ordered_ids.append((i, False))
         for idx_it, (iid, is_force) in enumerate(ordered_ids[:6]):
             cell = QFrame()
-            border_c = "#0AC8B9" if is_force else "#C89B3C"
+            border_c = "rgba(45, 212, 191, 140)" if is_force else "rgba(148, 163, 184, 52)"
             cell.setMinimumWidth(0)
             cell.setStyleSheet(
-                f"QFrame {{ background-color: rgba(4, 14, 26, 220); border: 1px solid {border_c}; border-radius: 2px; }}"
+                f"QFrame {{ background-color: rgba(15, 23, 42, 228); border: 1px solid {border_c}; border-radius: 7px; }}"
             )
             cl = QHBoxLayout(cell)
             cl.setContentsMargins(6, 4, 8, 4)
@@ -1764,20 +1874,18 @@ class LookupWindow(QWidget):
                 tip = f"{tip}\n{self._recap_summary}"
             self.recap_btn.setToolTip(tip)
             self.recap_btn.setStyleSheet(
-                "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                "stop:0 rgba(52, 41, 18, 228), stop:1 rgba(14, 28, 44, 236)); "
-                "border: 1px solid #C8AA6E; border-radius: 2px; padding: 0px 10px; "
-                "color: #F0E6D2; font-size: 11px; font-weight: bold; }"
-                "QPushButton:hover { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                "stop:0 rgba(74, 58, 24, 242), stop:1 rgba(10, 44, 64, 242)); "
-                "border-color: #0AC8B9; color: #FFFFFF; }"
-                "QPushButton:pressed { background-color: rgba(10, 28, 44, 245); border-color: #F0E6D2; }"
+                "QPushButton { background-color: rgba(200, 170, 110, 30); "
+                "border: 1px solid #C8AA6E; border-radius: 6px; padding: 0px 10px; "
+                "color: #F8FAFC; font-size: 11px; font-weight: bold; }"
+                "QPushButton:hover { background-color: rgba(20, 184, 166, 56); "
+                "border-color: #2DD4BF; color: #FFFFFF; }"
+                "QPushButton:pressed { background-color: rgba(13, 148, 136, 90); }"
             )
         else:
             self.recap_btn.setToolTip("完成一局海克斯大乱斗后自动生成赛后战报卡")
             self.recap_btn.setStyleSheet(
-                "QPushButton { background-color: rgba(8, 18, 32, 135); border: 1px solid #463714; "
-                "border-radius: 2px; padding: 0px 10px; color: #6B675E; font-size: 11px; font-weight: bold; }"
+                "QPushButton { background-color: rgba(15, 23, 42, 160); border: 1px solid rgba(148, 163, 184, 34); "
+                "border-radius: 6px; padding: 0px 10px; color: #64748B; font-size: 11px; font-weight: bold; }"
             )
 
     def _refresh_account_balance_labels(self, wallet: dict[str, Any]) -> None:
@@ -2502,7 +2610,7 @@ class LookupWindow(QWidget):
         lay.setContentsMargins(22, 8, 22, 8)
         lay.setSpacing(6)
 
-        form_card = HextechInteractiveCard("#C8AA6E")
+        form_card = HextechInteractiveCard("#38BDF8")
         fl = QVBoxLayout(form_card)
         fl.setContentsMargins(16, 10, 16, 10)
         fl.setSpacing(6)
@@ -2510,7 +2618,7 @@ class LookupWindow(QWidget):
         if not self._commercial:
             p_row = QHBoxLayout()
             p_lbl = QLabel("本地代理地址（留空直连）：")
-            p_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
+            p_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1;")
             self.proxy_edit = QLineEdit(self._cfg.proxy_url)
             p_row.addWidget(p_lbl)
             p_row.addWidget(self.proxy_edit, 1)
@@ -2518,7 +2626,7 @@ class LookupWindow(QWidget):
 
         lf_row = QHBoxLayout()
         lf_lbl = QLabel("《英雄联盟》客户端 / lockfile 路径：" if self._commercial else "国服 LeagueClient lockfile 路径：")
-        lf_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
+        lf_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1;")
         self.lockfile_edit = QLineEdit(self._cfg.lockfile_path)
         browse_btn = HextechActionButton("浏览选择", variant="gold", height=30)
         browse_btn.clicked.connect(self._browse_lockfile)
@@ -2605,15 +2713,20 @@ class LookupWindow(QWidget):
         tel_row.addWidget(self.view_agreement_btn)
         tel_row.addStretch(1)
         chk_grid.addLayout(tel_row, 3, 0)
-        chk_grid.addWidget(self.screen_recording_chk, 4, 0)
-        chk_grid.addWidget(self.drawer_build_recs_chk, 4, 1)
+        rec_row = QHBoxLayout()
+        rec_row.setContentsMargins(0, 0, 0, 0)
+        rec_row.setSpacing(12)
+        rec_row.addWidget(self.screen_recording_chk)
+        rec_row.addWidget(self.drawer_build_recs_chk)
+        rec_row.addStretch(1)
+        chk_grid.addLayout(rec_row, 4, 0)
 
         # P0-3: Compact Data Band Mode Selector in unused chk_grid cell (3, 1) to preserve 940x610 vertical budget
         band_row = QHBoxLayout()
         band_row.setContentsMargins(0, 0, 0, 0)
         band_row.setSpacing(6)
         band_lbl = QLabel("胜率分段：")
-        band_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-weight: bold;")
+        band_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1; font-weight: bold;")
         self.data_band_combo = QComboBox()
         self.data_band_combo.setMinimumWidth(136)
         self.data_band_combo.setFixedHeight(24)
@@ -2641,7 +2754,7 @@ class LookupWindow(QWidget):
         locale_row.setContentsMargins(0, 0, 0, 0)
         locale_row.setSpacing(4)
         locale_lbl = QLabel("客户端语言：")
-        locale_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-weight: bold;")
+        locale_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1; font-weight: bold;")
         self.client_locale_combo = QComboBox()
         self.client_locale_combo.setMinimumWidth(134)
         self.client_locale_combo.setFixedHeight(24)
@@ -2679,18 +2792,18 @@ class LookupWindow(QWidget):
         self.client_locale_combo.currentIndexChanged.connect(lambda _idx: self._refresh_locale_ocr_hint())
         self._refresh_locale_ocr_hint()
 
-        # Compact Hextech Custom Hotkey Strip (launches full game-style keybind editor)
+        # Compact Custom Hotkey Strip
         hk_bar = QFrame()
-        hk_bar.setFixedHeight(32)
+        hk_bar.setFixedHeight(34)
         hk_bar.setStyleSheet(
-            "QFrame { background-color: rgba(5, 16, 30, 220); border: 1px solid rgba(10, 200, 185, 110); "
-            "border-left: 3px solid #C8AA6E; border-radius: 2px; }"
+            "QFrame { background-color: rgba(15, 23, 42, 225); border: 1px solid rgba(56, 189, 248, 72); "
+            "border-radius: 8px; }"
         )
         hk_row = QHBoxLayout(hk_bar)
         hk_row.setContentsMargins(10, 3, 8, 3)
         hk_row.setSpacing(8)
-        hk_ttl = QLabel("◈ 游戏快捷键：")
-        hk_ttl.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-size: 11px; font-weight: bold;")
+        hk_ttl = QLabel("游戏快捷键：")
+        hk_ttl.setStyleSheet("border: none; background: transparent; color: #38BDF8; font-size: 11px; font-weight: bold;")
         self.hotkeys_summary_lbl = QLabel(format_hotkeys_summary(self._cfg.hotkeys))
         self.hotkeys_summary_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1; font-size: 10px;")
         self.open_hotkeys_btn = HextechActionButton("自定义快捷键", variant="cyan", height=26)
@@ -2725,16 +2838,16 @@ class LookupWindow(QWidget):
         fl.addLayout(save_row)
         lay.addWidget(form_card)
 
-        diag_card = HextechInteractiveCard("#0397AB")
+        diag_card = HextechInteractiveCard("#2DD4BF")
         dl = QVBoxLayout(diag_card)
         dl.setContentsMargins(16, 8, 16, 8)
         dl.setSpacing(4)
         diag_hdr_row = QHBoxLayout()
         diag_hdr_row.setContentsMargins(0, 0, 0, 0)
         diag_hdr_row.setSpacing(8)
-        self.diag_hdr_lbl = QLabel(f"◈ 实时系统诊断与热键（{format_hotkeys_summary(self._cfg.hotkeys)}）")
-        self.diag_hdr_lbl.setFont(display_font(10, bold=True, letter_spacing=0.8))
-        self.diag_hdr_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
+        self.diag_hdr_lbl = QLabel(f"实时系统诊断与热键（{format_hotkeys_summary(self._cfg.hotkeys)}）")
+        self.diag_hdr_lbl.setFont(display_font(10, bold=True, letter_spacing=0.4))
+        self.diag_hdr_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1;")
         self.diag_feedback_btn = HextechActionButton("问题反馈 & 上报日志", variant="cyan", height=26)
         self.diag_feedback_btn.setMinimumWidth(148)
         self.diag_feedback_btn.setToolTip("打开问题反馈窗，自动打包最近 20 局滚动脱敏日志回传开发后台")
@@ -2748,6 +2861,528 @@ class LookupWindow(QWidget):
         lay.addWidget(diag_card, 1)
 
         self.pages.addWidget(page)
+
+    @staticmethod
+    def _scout_rating_color(rating: int, is_unrated: bool = False) -> str:
+        if is_unrated or rating <= 0:
+            return "#64748B"
+        if rating >= 3000:
+            return "#FBBF24"
+        if rating >= 2550:
+            return "#C084FC"
+        if rating >= 2150:
+            return "#2DD4BF"
+        if rating >= 1850:
+            return "#60A5FA"
+        return "#94A3B8"
+
+    def _build_lobby_scout_page(self) -> None:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(10)
+
+        # 1. Top Summary & Refresh Banner
+        summary_card = HextechInteractiveCard("#2DD4BF")
+        sl = QHBoxLayout(summary_card)
+        sl.setContentsMargins(16, 10, 14, 10)
+        sl.setSpacing(12)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        ttl = QLabel("十人隐藏分雷达")
+        ttl.setFont(display_font(14, bold=True, letter_spacing=0.5))
+        ttl.setStyleSheet("border: none; background: transparent; color: #F8FAFC;")
+        self.scout_source_badge = QLabel("○ 待扫描")
+        self.scout_source_badge.setStyleSheet(
+            "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 55); "
+            "border-radius: 6px; padding: 2px 8px; color: #94A3B8; font-size: 11px; font-weight: bold;"
+        )
+        title_row.addWidget(ttl)
+        title_row.addWidget(self.scout_source_badge)
+        title_row.addStretch(1)
+
+        self.scout_subtitle_lbl = QLabel(
+            "基于 LCU 排位段位 + 近 15 场海克斯战绩估算，非官方后台精确 MMR · 进局自动刷新，平时可一键回看上局 10 人"
+        )
+        self.scout_subtitle_lbl.setWordWrap(True)
+        self.scout_subtitle_lbl.setStyleSheet(
+            "border: none; background: transparent; color: #94A3B8; font-size: 11px;"
+        )
+        left_col.addLayout(title_row)
+        left_col.addWidget(self.scout_subtitle_lbl)
+        sl.addLayout(left_col, 1)
+
+        # Compact KPI Tiles (Enemy Avg / Ally Avg / Diff)
+        kpi_specs = (
+            ("敌方均分", "scout_enemy_avg_lbl", "#FB7185"),
+            ("我方均分", "scout_ally_avg_lbl", "#38BDF8"),
+            ("均分差", "scout_gap_lbl", "#94A3B8"),
+        )
+        for k_title, attr_name, k_color in kpi_specs:
+            tile = QFrame()
+            tile.setMinimumWidth(78)
+            tile.setStyleSheet(
+                "QFrame { background-color: rgba(15, 23, 42, 232); "
+                "border: 1px solid rgba(148, 163, 184, 42); border-radius: 8px; }"
+            )
+            tl = QVBoxLayout(tile)
+            tl.setContentsMargins(10, 5, 10, 5)
+            tl.setSpacing(1)
+            l_cap = QLabel(k_title)
+            l_cap.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 10px;")
+            l_val = QLabel("--")
+            l_val.setFont(display_font(13, bold=True, letter_spacing=0.4))
+            l_val.setStyleSheet(f"border: none; background: transparent; color: {k_color};")
+            tl.addWidget(l_cap, alignment=Qt.AlignmentFlag.AlignCenter)
+            tl.addWidget(l_val, alignment=Qt.AlignmentFlag.AlignCenter)
+            setattr(self, attr_name, l_val)
+            sl.addWidget(tile)
+
+        self.scout_refresh_btn = HextechActionButton("刷新 10 人", variant="cyan", height=34)
+        self.scout_refresh_btn.setMinimumWidth(104)
+        self.scout_refresh_btn.setToolTip("通过本地只读 LCU 接口拉取当前对局（或上一局）10 人隐藏分与连胜/车队")
+        self.scout_refresh_btn.clicked.connect(self._handle_refresh_lobby_scout_clicked)
+        sl.addWidget(self.scout_refresh_btn)
+        lay.addWidget(summary_card)
+
+        # 2. Compact Insight Bar (Enemy Threat + Premades + Degraded Note)
+        self.scout_insight_bar = QFrame()
+        self.scout_insight_bar.setStyleSheet(
+            "QFrame { background-color: rgba(15, 23, 42, 215); "
+            "border: 1px solid rgba(148, 163, 184, 34); border-radius: 8px; }"
+        )
+        ibl = QHBoxLayout(self.scout_insight_bar)
+        ibl.setContentsMargins(12, 6, 12, 6)
+        ibl.setSpacing(10)
+        self.scout_insight_lbl = QLabel("")
+        self.scout_insight_lbl.setWordWrap(True)
+        self.scout_insight_lbl.setStyleSheet(
+            "border: none; background: transparent; color: #E2E8F0; font-size: 11px;"
+        )
+        ibl.addWidget(self.scout_insight_lbl, 1)
+        self.scout_insight_bar.hide()
+        lay.addWidget(self.scout_insight_bar)
+
+        # 3. Scrollable 5v5 Roster / Empty State Area
+        self.scout_scroll = QScrollArea()
+        self.scout_scroll.setWidgetResizable(True)
+        self.scout_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scout_scroll.viewport().setStyleSheet("background: transparent;")
+        self.scout_container = QWidget()
+        self.scout_container.setStyleSheet("background: transparent;")
+        self.scout_body_lay = QVBoxLayout(self.scout_container)
+        self.scout_body_lay.setContentsMargins(0, 2, 6, 6)
+        self.scout_body_lay.setSpacing(10)
+        self.scout_scroll.setWidget(self.scout_container)
+        lay.addWidget(self.scout_scroll, 1)
+
+        self._render_lobby_scout()
+        self.pages.addWidget(page)
+
+    def _handle_refresh_lobby_scout_clicked(self) -> None:
+        if self._lobby_scout_loading:
+            return
+        if self._on_refresh_lobby_scout is not None:
+            self.set_lobby_scout_loading(True)
+            self._on_refresh_lobby_scout()
+        else:
+            self.set_lobby_scout(None, source="empty", error="未连接英雄联盟客户端（请先启动 LoL / WeGame）")
+
+    def set_lobby_scout_loading(self, loading: bool, status_text: str = "") -> None:
+        self._lobby_scout_loading = bool(loading)
+        if hasattr(self, "scout_refresh_btn") and self.scout_refresh_btn is not None:
+            self.scout_refresh_btn.setEnabled(not self._lobby_scout_loading)
+            self.scout_refresh_btn.setText("读取中..." if self._lobby_scout_loading else "刷新 10 人")
+        if hasattr(self, "scout_source_badge") and self.scout_source_badge is not None and self._lobby_scout_loading:
+            self.scout_source_badge.setText("⏳ 正在读取 LCU...")
+            self.scout_source_badge.setStyleSheet(
+                "background-color: rgba(14, 116, 144, 52); border: 1px solid rgba(56, 189, 248, 120); "
+                "border-radius: 6px; padding: 2px 8px; color: #7DD3FC; font-size: 11px; font-weight: bold;"
+            )
+        if status_text and hasattr(self, "scout_subtitle_lbl") and self.scout_subtitle_lbl is not None:
+            self.scout_subtitle_lbl.setText(status_text)
+
+    def set_lobby_scout(
+        self,
+        snapshot: LobbyScoutSnapshot | None,
+        *,
+        source: str = "live",
+        error: str = "",
+    ) -> None:
+        """Update the 10-player Hidden MMR tab with live or last-match LobbyScoutSnapshot."""
+        self._lobby_scout_loading = False
+        self._lobby_scout_snapshot = snapshot
+        self._lobby_scout_source = (source or "").strip() if snapshot is not None else (source or "empty")
+        self._lobby_scout_error = (error or "").strip()
+        if hasattr(self, "scout_refresh_btn") and self.scout_refresh_btn is not None:
+            self.scout_refresh_btn.setEnabled(True)
+            self.scout_refresh_btn.setText("刷新 10 人")
+        self._render_lobby_scout()
+
+    def _get_scout_champion_pixmap(self, champ_id: str, size: int = 40, border_hex: str = "#38BDF8") -> QPixmap | None:
+        cid = str(champ_id or "").strip()
+        if not cid or self._store is None:
+            return None
+        cache_key = f"{cid}:{size}:{border_hex}"
+        cached = self._scout_icon_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        path = self._store.static.icons_dir / "champion" / f"{cid}.png"
+        if path.exists() and path.stat().st_size > 200:
+            pm = _circular_icon(str(path), size, border_hex)
+            if not pm.isNull():
+                self._scout_icon_cache[cache_key] = pm
+                return pm
+        if cid not in self._fetching_scout_icons:
+            self._fetching_scout_icons.add(cid)
+            store = self._store
+
+            def _fetch() -> None:
+                try:
+                    p = store.static.ensure_icon("champion", cid)
+                    if p is not None and p.exists():
+                        self._ui_invoker.invoke.emit(self._refresh_scout_icons_if_visible)
+                finally:
+                    self._fetching_scout_icons.discard(cid)
+
+            threading.Thread(target=_fetch, name=f"HexScoutIco-{cid}", daemon=True).start()
+        return None
+
+    def _refresh_scout_icons_if_visible(self) -> None:
+        if not self._closed and self._lobby_scout_snapshot is not None:
+            self._render_lobby_scout()
+
+    def _build_scout_player_card(self, card: PlayerScoutCard, *, is_enemy: bool) -> QFrame:
+        rating_color = self._scout_rating_color(card.hex_rating, card.is_unrated)
+        accent = "#FB7185" if is_enemy else "#38BDF8"
+        if card.is_mvp_carry:
+            accent = "#FBBF24"
+        row = HextechInteractiveCard(accent)
+        row.setMinimumHeight(64)
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(12, 8, 12, 8)
+        hl.setSpacing(10)
+
+        # Avatar
+        av = QLabel()
+        av.setFixedSize(40, 40)
+        av.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        av.setStyleSheet("border: none; background: transparent;")
+        pm = self._get_scout_champion_pixmap(card.champion_id, 40, accent)
+        if pm is not None:
+            av.setPixmap(pm)
+        else:
+            initial = (card.champion_name or "?")[:1]
+            av.setText(initial)
+            av.setStyleSheet(
+                f"background-color: rgba(15, 23, 42, 235); border: 1.5px solid {accent}; "
+                "border-radius: 20px; color: #F8FAFC; font-size: 14px; font-weight: bold;"
+            )
+        hl.addWidget(av)
+
+        # Middle 2-line player metadata
+        mid = QVBoxLayout()
+        mid.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
+        champ_disp = (
+            self._store.display_hero_name(card.champion_id, card.champion_name)
+            if (self._store is not None and card.champion_id)
+            else (card.champion_name or "未知英雄")
+        )
+        champ_lbl = QLabel(champ_disp)
+        champ_lbl.setFont(display_font(11, bold=True, letter_spacing=0.3))
+        champ_lbl.setStyleSheet("border: none; background: transparent; color: #F8FAFC;")
+        top_row.addWidget(champ_lbl)
+
+        if card.summoner_name:
+            sname = (card.summoner_name[:11] + "…") if len(card.summoner_name) > 12 else card.summoner_name
+            sn_lbl = QLabel(sname)
+            sn_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 11px;")
+            sn_lbl.setToolTip(card.summoner_name)
+            top_row.addWidget(sn_lbl)
+
+        if card.is_mvp_carry:
+            mvp_pill = QLabel("👑 全场最高")
+            mvp_pill.setStyleSheet(
+                "background-color: rgba(251, 191, 36, 36); border: 1px solid rgba(251, 191, 36, 150); "
+                "border-radius: 5px; padding: 1px 6px; color: #FDE68A; font-size: 10px; font-weight: bold;"
+            )
+            top_row.addWidget(mvp_pill)
+
+        if card.premade_group:
+            pm_pill = QLabel(card.premade_group)
+            pm_pill.setStyleSheet(
+                "background-color: rgba(168, 85, 247, 36); border: 1px solid rgba(192, 132, 252, 140); "
+                "border-radius: 5px; padding: 1px 6px; color: #E9D5FF; font-size: 10px; font-weight: bold;"
+            )
+            top_row.addWidget(pm_pill)
+        top_row.addStretch(1)
+        mid.addLayout(top_row)
+
+        bot_row = QHBoxLayout()
+        bot_row.setContentsMargins(0, 0, 0, 0)
+        bot_row.setSpacing(6)
+
+        rank_txt = card.rank_label or "未定级"
+        rank_is_high = any(k in rank_txt for k in ("王者", "宗师", "大师", "钻", "翡翠"))
+        rank_pill = QLabel(rank_txt)
+        rank_pill.setStyleSheet(
+            (
+                "background-color: rgba(56, 189, 248, 30); border: 1px solid rgba(56, 189, 248, 110); "
+                "border-radius: 5px; padding: 1px 6px; color: #BAE6FD; font-size: 10px; font-weight: bold;"
+            )
+            if rank_is_high
+            else (
+                "background-color: rgba(30, 41, 59, 210); border: 1px solid rgba(148, 163, 184, 48); "
+                "border-radius: 5px; padding: 1px 6px; color: #CBD5E1; font-size: 10px;"
+            )
+        )
+        bot_row.addWidget(rank_pill)
+
+        if card.aram_games > 0:
+            wr_pct = int(round(card.aram_wr * 100))
+            wr_c = "#34D399" if wr_pct >= 55 else ("#FB7185" if wr_pct <= 42 else "#CBD5E1")
+            wr_lbl = QLabel(f"近{card.aram_games}场 胜率 {wr_pct}% · KDA {card.kda:.1f}")
+            wr_lbl.setStyleSheet(f"border: none; background: transparent; color: {wr_c}; font-size: 11px;")
+            bot_row.addWidget(wr_lbl)
+        elif card.hidden_history:
+            hid_lbl = QLabel("隐藏战绩（仅排位参考）" if card.rank_prior > 0 else "隐藏战绩")
+            hid_lbl.setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 11px;")
+            bot_row.addWidget(hid_lbl)
+        else:
+            no_g = QLabel("近期无海克斯记录")
+            no_g.setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 11px;")
+            bot_row.addWidget(no_g)
+
+        if card.streak_tag:
+            is_win = "胜" in card.streak_tag
+            st_pill = QLabel(card.streak_tag)
+            st_pill.setStyleSheet(
+                (
+                    "background-color: rgba(16, 185, 129, 36); border: 1px solid rgba(52, 211, 153, 130); "
+                    "border-radius: 5px; padding: 1px 6px; color: #6EE7B7; font-size: 10px; font-weight: bold;"
+                )
+                if is_win
+                else (
+                    "background-color: rgba(244, 63, 94, 34); border: 1px solid rgba(251, 113, 133, 130); "
+                    "border-radius: 5px; padding: 1px 6px; color: #FDA4AF; font-size: 10px; font-weight: bold;"
+                )
+            )
+            bot_row.addWidget(st_pill)
+        bot_row.addStretch(1)
+        mid.addLayout(bot_row)
+        hl.addLayout(mid, 1)
+
+        # Right Prominent Rating Block
+        score_col = QVBoxLayout()
+        score_col.setSpacing(1)
+        score_col.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if not card.is_unrated and card.hex_rating > 0:
+            val_txt = str(card.hex_rating)
+            cap_txt = "隐藏分"
+            val_color = rating_color
+        elif card.rank_prior > 0:
+            val_txt = f"~{card.rank_prior}"
+            cap_txt = "排位估分"
+            val_color = "#94A3B8"
+        else:
+            val_txt = "--"
+            cap_txt = "暂无评分"
+            val_color = "#64748B"
+
+        val_lbl = QLabel(val_txt)
+        val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        val_lbl.setFont(display_font(15, bold=True, letter_spacing=0.4))
+        val_lbl.setStyleSheet(f"border: none; background: transparent; color: {val_color};")
+        cap_lbl = QLabel(cap_txt)
+        cap_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        cap_lbl.setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 9px;")
+        score_col.addWidget(val_lbl)
+        score_col.addWidget(cap_lbl)
+        hl.addLayout(score_col)
+        return row
+
+    def _clear_scout_body(self) -> None:
+        old = self.scout_scroll.takeWidget()
+        if old is not None:
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
+        self.scout_container = QWidget()
+        self.scout_container.setStyleSheet("background: transparent;")
+        self.scout_body_lay = QVBoxLayout(self.scout_container)
+        self.scout_body_lay.setContentsMargins(0, 2, 6, 6)
+        self.scout_body_lay.setSpacing(10)
+        self.scout_scroll.setWidget(self.scout_container)
+
+    def _render_lobby_scout(self) -> None:
+        if not hasattr(self, "scout_scroll") or self.scout_scroll is None:
+            return
+        self._clear_scout_body()
+        snap = self._lobby_scout_snapshot
+
+        if snap is None:
+            self.scout_enemy_avg_lbl.setText("--")
+            self.scout_ally_avg_lbl.setText("--")
+            self.scout_gap_lbl.setText("--")
+            self.scout_gap_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8;")
+            self.scout_insight_bar.hide()
+
+            if self._lobby_scout_error:
+                self.scout_source_badge.setText("! 未获取到对局")
+                self.scout_source_badge.setStyleSheet(
+                    "background-color: rgba(120, 53, 15, 70); border: 1px solid rgba(251, 191, 36, 120); "
+                    "border-radius: 6px; padding: 2px 8px; color: #FDE68A; font-size: 11px; font-weight: bold;"
+                )
+            else:
+                self.scout_source_badge.setText("○ 待扫描")
+                self.scout_source_badge.setStyleSheet(
+                    "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 55); "
+                    "border-radius: 6px; padding: 2px 8px; color: #94A3B8; font-size: 11px; font-weight: bold;"
+                )
+
+            empty_card = HextechInteractiveCard("#38BDF8")
+            el = QVBoxLayout(empty_card)
+            el.setContentsMargins(28, 32, 28, 32)
+            el.setSpacing(12)
+            el.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            e_ttl = QLabel("一键透视 10 人隐藏分、胜率、连胜与开黑车队")
+            e_ttl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            e_ttl.setFont(display_font(14, bold=True))
+            e_ttl.setStyleSheet("border: none; background: transparent; color: #F8FAFC;")
+
+            desc_txt = self._lobby_scout_error or (
+                "对局加载后自动扫描敌我 10 人隐藏分；当前不在对局中时，点击下方按钮即可直接回看【上一局 10 人】战绩与估算隐藏分。"
+            )
+            e_desc = QLabel(desc_txt)
+            e_desc.setWordWrap(True)
+            e_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            e_desc.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 12px;")
+
+            cta = HextechActionButton("立即读取当前 / 上局 10 人", variant="cyan", height=36)
+            cta.setMinimumWidth(210)
+            cta.clicked.connect(self._handle_refresh_lobby_scout_clicked)
+
+            el.addWidget(e_ttl)
+            el.addWidget(e_desc)
+            el.addWidget(cta, 0, Qt.AlignmentFlag.AlignCenter)
+            self.scout_body_lay.addStretch(1)
+            self.scout_body_lay.addWidget(empty_card)
+            self.scout_body_lay.addStretch(1)
+            return
+
+        # Source badge styling
+        src_map = {
+            "live": (
+                "● 当前对局实时",
+                "background-color: rgba(16, 185, 129, 36); border: 1px solid rgba(52, 211, 153, 140); "
+                "border-radius: 6px; padding: 2px 8px; color: #6EE7B7; font-size: 11px; font-weight: bold;",
+            ),
+            "champ_select": (
+                "● 选人阶段（敌方载入后可见）",
+                "background-color: rgba(245, 158, 11, 36); border: 1px solid rgba(251, 191, 36, 130); "
+                "border-radius: 6px; padding: 2px 8px; color: #FDE68A; font-size: 11px; font-weight: bold;",
+            ),
+            "last_match": (
+                "● 上局 10 人回看",
+                "background-color: rgba(56, 189, 248, 34); border: 1px solid rgba(56, 189, 248, 130); "
+                "border-radius: 6px; padding: 2px 8px; color: #7DD3FC; font-size: 11px; font-weight: bold;",
+            ),
+        }
+        src_txt, src_qss = src_map.get(self._lobby_scout_source, src_map["live"])
+        self.scout_source_badge.setText(src_txt)
+        self.scout_source_badge.setStyleSheet(src_qss)
+
+        # Compute averages
+        rated_enemies = [c.hex_rating for c in snap.enemy_team if (not c.is_unrated and c.hex_rating > 0)]
+        rated_allies = [c.hex_rating for c in snap.my_team if (not c.is_unrated and c.hex_rating > 0)]
+        enemy_avg = int(round(sum(rated_enemies) / len(rated_enemies))) if rated_enemies else 0
+        ally_avg = int(round(sum(rated_allies) / len(rated_allies))) if rated_allies else 0
+
+        self.scout_enemy_avg_lbl.setText(str(enemy_avg) if enemy_avg > 0 else "--")
+        self.scout_ally_avg_lbl.setText(str(ally_avg) if ally_avg > 0 else "--")
+        if enemy_avg > 0 and ally_avg > 0:
+            gap = ally_avg - enemy_avg
+            self.scout_gap_lbl.setText(f"{gap:+d}")
+            gap_c = "#34D399" if gap >= 40 else ("#FB7185" if gap <= -40 else "#CBD5E1")
+            self.scout_gap_lbl.setStyleSheet(f"border: none; background: transparent; color: {gap_c};")
+        else:
+            self.scout_gap_lbl.setText("--")
+            self.scout_gap_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8;")
+
+        # Insight ribbon
+        insights: list[str] = []
+        if snap.top_enemy_card is not None and snap.top_enemy_card.hex_rating > 0:
+            te = snap.top_enemy_card
+            te_name = (
+                self._store.display_hero_name(te.champion_id, te.champion_name)
+                if (self._store is not None and te.champion_id)
+                else te.champion_name
+            )
+            insights.append(f"⚠ 敌方头号大腿：{te_name} ({te.hex_rating}分 · 胜率{int(round(te.aram_wr * 100))}%)")
+        if snap.premade_notes:
+            insights.append("车队检测：" + "  ·  ".join(snap.premade_notes))
+        if snap.degraded_count > 0:
+            insights.append(f"{snap.degraded_count} 人隐藏战绩（无法读取近期场次）")
+        if insights:
+            self.scout_insight_lbl.setText("   |   ".join(insights))
+            self.scout_insight_bar.show()
+        else:
+            self.scout_insight_bar.hide()
+
+        # Two-column 5v5 layout: Enemy team primary on left, Ally team on right
+        cols = QHBoxLayout()
+        cols.setContentsMargins(0, 0, 0, 0)
+        cols.setSpacing(12)
+
+        for is_enemy, team_cards, col_title, hdr_accent, avg_val in (
+            (True, snap.enemy_team, f"敌方阵营（{len(snap.enemy_team)} 人）", "#FB7185", enemy_avg),
+            (False, snap.my_team, f"我方阵营（{len(snap.my_team)} 人）", "#38BDF8", ally_avg),
+        ):
+            col_box = QVBoxLayout()
+            col_box.setSpacing(7)
+
+            hdr = QFrame()
+            hdr.setStyleSheet(
+                f"QFrame {{ background-color: rgba(15, 23, 42, 220); "
+                f"border: 1px solid rgba(148, 163, 184, 34); border-left: 3px solid {hdr_accent}; border-radius: 8px; }}"
+            )
+            hl = QHBoxLayout(hdr)
+            hl.setContentsMargins(12, 6, 12, 6)
+            h_lbl = QLabel(col_title)
+            h_lbl.setFont(display_font(11, bold=True))
+            h_lbl.setStyleSheet(f"border: none; background: transparent; color: {hdr_accent};")
+            avg_lbl = QLabel(f"均分 {avg_val}" if avg_val > 0 else "均分 --")
+            avg_lbl.setStyleSheet("border: none; background: transparent; color: #CBD5E1; font-size: 11px; font-weight: bold;")
+            hl.addWidget(h_lbl)
+            hl.addStretch(1)
+            hl.addWidget(avg_lbl)
+            col_box.addWidget(hdr)
+
+            if team_cards:
+                for p_card in team_cards:
+                    col_box.addWidget(self._build_scout_player_card(p_card, is_enemy=is_enemy))
+            else:
+                ph = QLabel("敌方阵容将在进入载入界面后显示" if is_enemy else "暂无玩家数据")
+                ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ph.setStyleSheet(
+                    "background-color: rgba(15, 23, 42, 160); border: 1px dashed rgba(148, 163, 184, 48); "
+                    "border-radius: 10px; padding: 28px; color: #64748B; font-size: 12px;"
+                )
+                col_box.addWidget(ph)
+            col_box.addStretch(1)
+            cols.addLayout(col_box, 1)
+
+        self.scout_body_lay.addLayout(cols)
+        self.scout_body_lay.addStretch(1)
 
     def update_hotkeys_display(self, hk: HotkeyConfig, occupied: dict[str, str] | None = None) -> None:
         """Dynamically sync all visible hotkey labels/tooltips after user saves custom bindings."""
@@ -2786,7 +3421,7 @@ class LookupWindow(QWidget):
                 )
             self.hotkeys_summary_lbl.setToolTip(summary)
         if self.diag_hdr_lbl is not None:
-            self.diag_hdr_lbl.setText(f"◈ 实时系统诊断与热键（{summary}）")
+            self.diag_hdr_lbl.setText(f"实时系统诊断与热键（{summary}）")
 
     def _switch_page(self, idx: int, *, force: bool = False) -> None:
         if not force and 0 <= idx < len(self.nav_btns) and not self.nav_btns[idx].isEnabled():
@@ -2799,6 +3434,9 @@ class LookupWindow(QWidget):
         if self._on_tab_changed is not None:
             tab_name = self._TAB_NAMES[idx] if 0 <= idx < len(self._TAB_NAMES) else str(idx)
             self._on_tab_changed(idx, tab_name)
+        if idx == 4 and self._lobby_scout_snapshot is None and not self._lobby_scout_loading and self._on_refresh_lobby_scout is not None:
+            self.set_lobby_scout_loading(True)
+            self._on_refresh_lobby_scout()
         # Smooth OutCubic fade-in transition on page change (stop prior anim first to prevent dangling Qt C++ pointers)
         self._stop_page_fade_anim()
         w = self.pages.currentWidget()
@@ -3312,32 +3950,31 @@ class LookupWindow(QWidget):
                 f"{self._store.static.get_spell_name(s.spell_ids[0])}+{self._store.static.get_spell_name(s.spell_ids[1])} ({s.win_rate * 100:.1f}%)"
                 for s in spells
             )
-            sp_lbl = QLabel(f"◈ 推荐召唤师技能：{sp_txt}")
+            sp_lbl = QLabel(f"推荐召唤师技能：{sp_txt}")
             sp_lbl.setWordWrap(True)
             sp_lbl.setMinimumWidth(0)
-            sp_lbl.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 11px;")
+            sp_lbl.setStyleSheet("border: none; background: transparent; color: #2DD4BF; font-size: 11px;")
             title_col.addWidget(sp_lbl)
         bh.addLayout(title_col, 1)
 
-        # Metallic KPI Tiles with sculpted Cinzel numerals (compact padding so 940px never clips!)
+        # Modern KPI Tiles (compact padding so 940px never clips!)
         for k_title, k_val, k_color in (
-            ("版本胜率", f"{hero.win_rate * 100:.2f}%", "#0AC8B9" if hero.win_rate >= 0.50 else "#F0E6D2"),
-            ("全英雄排名", f"#{hero.rank}", "#C8AA6E"),
-            ("有效场次", f"{hero.games:,}", "#F0E6D2"),
+            ("版本胜率", f"{hero.win_rate * 100:.2f}%", "#2DD4BF" if hero.win_rate >= 0.50 else "#F1F5F9"),
+            ("全英雄排名", f"#{hero.rank}", "#FBBF24"),
+            ("有效场次", f"{hero.games:,}", "#E2E8F0"),
         ):
             kpi = QFrame()
             kpi.setStyleSheet(
-                "QFrame { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                "stop:0 rgba(8, 18, 32, 210), stop:1 rgba(2, 9, 18, 225)); "
-                "border: 1px solid #5C461E; border-radius: 2px; }"
+                "QFrame { background-color: rgba(15, 23, 42, 228); "
+                "border: 1px solid rgba(148, 163, 184, 42); border-radius: 8px; }"
             )
             kl = QVBoxLayout(kpi)
-            kl.setContentsMargins(8, 5, 8, 5)
+            kl.setContentsMargins(10, 6, 10, 6)
             kl.setSpacing(2)
             l1 = QLabel(k_title)
-            l1.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 9px;")
+            l1.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 9px;")
             l2 = QLabel(k_val)
-            l2.setFont(latin_serif_font(11, bold=True, letter_spacing=0.6))
+            l2.setFont(display_font(12, bold=True, letter_spacing=0.4))
             l2.setStyleSheet(f"border: none; background: transparent; color: {k_color};")
             kl.addWidget(l1, alignment=Qt.AlignmentFlag.AlignCenter)
             kl.addWidget(l2, alignment=Qt.AlignmentFlag.AlignCenter)
@@ -3366,9 +4003,9 @@ class LookupWindow(QWidget):
             )
         scored.sort(key=lambda s: s.delta, reverse=True)
 
-        aug_hdr = QLabel("◈  最强海克斯 TOP 10（贝叶斯防噪排序）")
-        aug_hdr.setFont(display_font(11, bold=True, letter_spacing=1.5))
-        aug_hdr.setStyleSheet("color: #C8AA6E; padding-top: 2px;")
+        aug_hdr = QLabel("最强海克斯 TOP 10（贝叶斯防噪排序）")
+        aug_hdr.setFont(display_font(11, bold=True, letter_spacing=0.6))
+        aug_hdr.setStyleSheet("color: #CBD5E1; padding-top: 4px;")
         self.detail_lay.addWidget(aug_hdr)
 
         grid_wrap = QWidget()
@@ -3389,9 +4026,9 @@ class LookupWindow(QWidget):
             cl.setSpacing(6)
 
             tb = QLabel(s.tier)
-            tb.setFixedWidth(28)
+            tb.setFixedWidth(34)
             tb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            tb.setFont(latin_serif_font(9, bold=True, letter_spacing=0.4))
+            tb.setFont(display_font(9, bold=True, letter_spacing=0.4))
             tb.setStyleSheet(tier_badge_qss(s.tier))
 
             mid = QVBoxLayout()
@@ -3435,21 +4072,21 @@ class LookupWindow(QWidget):
             dl = QVBoxLayout(d_card)
             dl.setContentsMargins(12, 8, 12, 8)
             dl.setSpacing(6)
-            dh = QLabel("◈  命运之武器（3081）专属绑定装胜率榜")
-            dh.setFont(display_font(10, bold=True, letter_spacing=1.2))
-            dh.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+            dh = QLabel("命运之武器（3081）专属绑定装胜率榜")
+            dh.setFont(display_font(10, bold=True, letter_spacing=0.5))
+            dh.setStyleSheet("border: none; background: transparent; color: #F8FAFC;")
             dl.addWidget(dh)
             d_grid = QGridLayout()
             d_grid.setSpacing(6)
             for d_idx, d in enumerate(destiny):
                 d_disp = self._store.display_item_name(d.item_id, d.name)
-                pill = QLabel(f"◇ {d_disp}  {d.win_rate * 100:.1f}% ({d.delta * 100:+.1f}%)")
+                pill = QLabel(f"{d_disp}  {d.win_rate * 100:.1f}% ({d.delta * 100:+.1f}%)")
                 pill.setMinimumWidth(0)
                 if d_disp != d.name:
                     pill.setToolTip(f"{d_disp}（国服：{d.name}）")
                 pill.setStyleSheet(
-                    "background-color: rgba(1, 10, 19, 195); border: 1px solid #C89B3C; "
-                    "border-radius: 2px; padding: 4px 8px; color: #F0E6D2; font-weight: bold; font-size: 11px;"
+                    "background-color: rgba(15, 23, 42, 215); border: 1px solid rgba(251, 191, 36, 95); "
+                    "border-radius: 7px; padding: 5px 10px; color: #F8FAFC; font-weight: bold; font-size: 11px;"
                 )
                 d_grid.addWidget(pill, d_idx // 2, d_idx % 2)
             d_grid.setColumnStretch(0, 1)
@@ -3462,35 +4099,35 @@ class LookupWindow(QWidget):
         sig = get_hero_signature_db().get(hid, hero.name)
         if sig is not None:
             sig_names = " › ".join(self._store.display_item_name(i) for i in sig.signature_items[:5])
-            sig_lbl = QLabel(f"◈ 海克斯招牌定位（低权重参考，以大数据为准）：【{sig.archetype}】{sig_names} — {sig.note}")
+            sig_lbl = QLabel(f"海克斯招牌定位（低权重参考，以大数据为准）：【{sig.archetype}】{sig_names} — {sig.note}")
             sig_lbl.setWordWrap(True)
             sig_lbl.setStyleSheet(
-                "background-color: rgba(12, 30, 48, 175); border: 1px solid rgba(200, 170, 110, 115); "
-                "border-radius: 2px; padding: 6px 10px; color: #F0E6D2; font-size: 11px;"
+                "background-color: rgba(15, 28, 46, 210); border: 1px solid rgba(56, 189, 248, 72); "
+                "border-radius: 8px; padding: 7px 12px; color: #E2E8F0; font-size: 11px;"
             )
             self.detail_lay.addWidget(sig_lbl)
         if builds:
-            b_hdr = QLabel("◈  26.23 高胜率有序三件套")
-            b_hdr.setFont(display_font(11, bold=True, letter_spacing=1.5))
-            b_hdr.setStyleSheet("color: #C8AA6E; padding-top: 2px;")
+            b_hdr = QLabel("26.23 高胜率有序三件套")
+            b_hdr.setFont(display_font(11, bold=True, letter_spacing=0.6))
+            b_hdr.setStyleSheet("color: #CBD5E1; padding-top: 4px;")
             self.detail_lay.addWidget(b_hdr)
 
             for b in builds:
-                bc = HextechInteractiveCard("#0397AB")
+                bc = HextechInteractiveCard("#38BDF8")
                 bl = QHBoxLayout(bc)
                 bl.setContentsMargins(12, 7, 12, 7)
                 bl.setSpacing(6)
                 for idx_i, iid in enumerate(b.items):
                     if idx_i > 0:
                         sep = QLabel("›")
-                        sep.setStyleSheet("border: none; background: transparent; color: #785A28; font-weight: bold; font-size: 13px;")
+                        sep.setStyleSheet("border: none; background: transparent; color: #64748B; font-weight: bold; font-size: 13px;")
                         bl.addWidget(sep)
                     info = self._store.get_item_info(iid)
                     it_disp = self._store.display_item_name(iid, info.name)
                     ico = QLabel()
-                    ico.setFixedSize(26, 26)
+                    ico.setFixedSize(28, 28)
                     ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    ico.setStyleSheet("background-color: #091428; border: 1px solid #C89B3C; border-radius: 2px;")
+                    ico.setStyleSheet("background-color: #0F172A; border: 1px solid rgba(148, 163, 184, 65); border-radius: 6px;")
                     ipm = self._get_item_pixmap(iid, 24)
                     if ipm is not None:
                         ico.setPixmap(ipm)
@@ -3515,11 +4152,11 @@ class LookupWindow(QWidget):
                 f"{self._store.display_augment_name(s.augment_id, s.name)} ({s.delta * 100:+.1f}%)"
                 for s in scored[-4:]
             )
-            trap_lbl = QLabel(f"◇ 避坑海克斯：{trap_names}")
+            trap_lbl = QLabel(f"避坑海克斯：{trap_names}")
             trap_lbl.setWordWrap(True)
             trap_lbl.setStyleSheet(
-                "background-color: rgba(110, 24, 24, 115); border: 1px solid rgba(220, 38, 38, 130); "
-                "border-radius: 2px; padding: 7px 12px; color: #FCA5A5; font-size: 11px;"
+                "background-color: rgba(127, 29, 29, 105); border: 1px solid rgba(248, 113, 113, 110); "
+                "border-radius: 8px; padding: 8px 12px; color: #FCA5A5; font-size: 11px;"
             )
             self.detail_lay.addWidget(trap_lbl)
 

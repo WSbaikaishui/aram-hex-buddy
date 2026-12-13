@@ -67,7 +67,11 @@ from hex_helper.game.action_tracker import MatchActionTracker
 from hex_helper.game.lcu_client import LcuClient
 from hex_helper.game.live_client import LiveClientReader
 from hex_helper.game.lol_locator import is_riot_overseas_lockfile
-from hex_helper.game.lobby_scout import LobbyScoutSnapshot, scout_lobby_readonly
+from hex_helper.game.lobby_scout import (
+    LobbyScoutSnapshot,
+    scout_active_or_last_match_readonly,
+    scout_lobby_readonly,
+)
 from hex_helper.game.models import ChampSelectState, LiveMatchSnapshot
 from hex_helper.logging_ring import install_match_log_handler
 from hex_helper.scoring.augment_combo import (
@@ -1687,6 +1691,7 @@ class HexHelperController:
             on_open_feedback=self.open_feedback_dialog,
             on_open_community_group=self.open_community_group_dialog,
             on_reset_overlay_sizes=self._reset_overlay_sizes,
+            on_refresh_lobby_scout=self._manual_refresh_lobby_scout,
             devlab_active=(self._devlab_active and not self._commercial),
             on_devlab_badge_clicked=(self._open_devlab_folder if self._devlab_active else None),
             on_search_settled=(self._on_lookup_search_settled if self._devlab_active else None),
@@ -5527,7 +5532,9 @@ class HexHelperController:
         )
         allow_brief_expand = (
             trig_reason != "pre_death_warmup"
+            and (self._commercial or bool(getattr(self.cfg, "auto_peek_on_death", False)))
             and not self._overlays_hidden_by_user
+            and not bool(getattr(self, "_drawer_hidden_by_user", False))
             and not self._is_full_locked()
             and self.sm.state != GameState.AUGMENT_PICKING
         )
@@ -7894,6 +7901,9 @@ class HexHelperController:
         self._lobby_scout = snap
         game_time_s = float(self._last_live.game_time or 0.0) if self._last_live else 0.0
         self.edge_drawer.set_lobby_scout(snap, game_time_s=game_time_s)
+        lw = getattr(self, "lookup_window", None)
+        if lw is not None and hasattr(lw, "set_lobby_scout"):
+            lw.set_lobby_scout(snap, source="live")
         if getattr(self, "_devlab_active", False):
             if snap is not None:
                 ally_r = [int(c.hex_rating) for c in snap.my_team]
@@ -7940,6 +7950,53 @@ class HexHelperController:
             match_key,
             source="lobby_scout_ready" if snap is not None else "lobby_scout_empty",
         )
+
+    def _manual_refresh_lobby_scout(self) -> None:
+        """Read-only manual refresh for the LookupWindow 10-player Hidden MMR tab (live or last match)."""
+        if getattr(self, "_manual_scout_in_flight", False):
+            return
+        self._manual_scout_in_flight = True
+        scout_lcu, should_close = self._make_lobby_scout_lcu()
+
+        def _worker(lcu_handle: Any, close_after: bool) -> None:
+            snap: LobbyScoutSnapshot | None = None
+            source = "empty"
+            err = ""
+            try:
+                snap, source = scout_active_or_last_match_readonly(
+                    lcu_handle,
+                    self.store,
+                    pace_s=0.04,
+                )
+                if snap is None:
+                    err = "暂未检测到对局或最近战绩（请确认已打开英雄联盟客户端，且至少完成过 1 局游戏）"
+            except Exception as exc:
+                logger.debug("Manual LobbyScout failed: %s", exc)
+                err = "读取客户端战绩失败，请确认英雄联盟客户端已登录后重试"
+            finally:
+                if close_after:
+                    try:
+                        lcu_handle.close()
+                    except Exception:
+                        pass
+
+            def _apply() -> None:
+                self._manual_scout_in_flight = False
+                if self._stop_event.is_set():
+                    return
+                lw = getattr(self, "lookup_window", None)
+                if lw is not None and hasattr(lw, "set_lobby_scout"):
+                    lw.set_lobby_scout(snap, source=source, error=err)
+
+            if not self._stop_event.is_set():
+                self.ui_invoker.invoke.emit(_apply)
+
+        threading.Thread(
+            target=_worker,
+            args=(scout_lcu, should_close),
+            name="HexManualLobbyScout",
+            daemon=True,
+        ).start()
 
     def _safe_get_lcu_game_id(self) -> tuple[int, int]:
         lcu = getattr(self, "lcu", None)

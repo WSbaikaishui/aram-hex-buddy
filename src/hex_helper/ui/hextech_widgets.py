@@ -111,12 +111,12 @@ class _AnimatedHextechButton(QAbstractButton):
 
 
 class HextechPlayButton(_AnimatedHextechButton):
-    """Pixel-crafted replica of the League of Legends Client top-left Hextech PLAY chevron button."""
+    """Modern dark-glass pill CTA with inset emblem (toggles in-game Edge Drawer)."""
 
     def __init__(self, text: str = "PLAY", parent=None) -> None:
         super().__init__(text, parent)
-        self.setFixedSize(192, 50)
-        self._emblem = load_app_pixmap(44)
+        self.setFixedSize(148, 40)
+        self._emblem = load_app_pixmap(28)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -129,111 +129,55 @@ class HextechPlayButton(_AnimatedHextechButton):
         t = self._hover_t
         sink = 1.0 if self._press_t > 0.5 else 0.0
 
-        # 1. Outer recessed antique-bronze housing rectangle behind right wing
-        frame_rect = QRectF(26.0, 5.0 + sink * 0.5, w - 28.0, h - 10.0)
-        p.fillRect(frame_rect, QColor("#040C14"))
-        p.setPen(QPen(QColor("#5C461E" if t < 0.5 else "#9A7738"), 1.0))
-        p.drawRect(frame_rect)
-
-        # 2. Inner dark ghost shadow chevron nested inside right end
-        ghost = QPainterPath()
-        gx0 = frame_rect.right() - 26.0
-        gy_top = frame_rect.top() + 3.0
-        gy_bot = frame_rect.bottom() - 3.0
-        gy_mid = (gy_top + gy_bot) * 0.5
-        ghost.moveTo(gx0, gy_top)
-        ghost.lineTo(frame_rect.right() - 4.0, gy_top)
-        ghost.lineTo(frame_rect.right() - 4.0, gy_bot)
-        ghost.lineTo(gx0, gy_bot)
-        ghost.lineTo(frame_rect.right() - 12.0, gy_mid)
-        ghost.closeSubpath()
-        p.fillPath(ghost, QColor(12, 34, 46, int(170 + 50 * t)))
-        p.setPen(QPen(QColor(22, 74, 92, int(155 + 75 * t)), 1.2))
-        p.drawPath(ghost)
-
-        # 3. Main sculpted chevron body with left concave arc hugging the circular medallion
-        cy = h * 0.5 + sink * 0.5
-        top_y = 8.5 + sink * 0.5
-        bot_y = h - 8.5 + sink * 0.5
-        tip_x = frame_rect.right() - 8.0
-        shoulder_x = tip_x - 16.0
-        arc_left_x = 40.0
-
-        chevron = QPainterPath()
-        chevron.moveTo(arc_left_x, top_y)
-        chevron.lineTo(shoulder_x, top_y)
-        chevron.lineTo(tip_x, cy)
-        chevron.lineTo(shoulder_x, bot_y)
-        chevron.lineTo(arc_left_x, bot_y)
-        chevron.quadTo(arc_left_x + 13.0, cy, arc_left_x, top_y)
-        chevron.closeSubpath()
+        rect = QRectF(1.5, 1.5 + sink * 0.6, w - 3.0, h - 3.0)
+        pill = QPainterPath()
+        pill.addRoundedRect(rect, 10.0, 10.0)
 
         if t > 0.02:
-            p.setPen(QPen(QColor(10, 200, 185, int(68 * t)), 5.5))
-            p.drawPath(chevron)
+            p.setPen(QPen(QColor(45, 212, 191, int(55 * t)), 3.5))
+            p.drawPath(pill)
 
-        fill = QLinearGradient(0.0, top_y, 0.0, bot_y)
-        fill.setColorAt(0.0, QColor(int(34 + 10 * t), int(44 + 34 * t), int(54 + 44 * t)))
-        fill.setColorAt(0.5, QColor(int(24 + 8 * t), int(31 + 28 * t), int(40 + 36 * t)))
-        fill.setColorAt(1.0, QColor(int(17 + 5 * t), int(23 + 20 * t), int(30 + 28 * t)))
-        p.fillPath(chevron, QBrush(fill))
+        bg = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
+        bg.setColorAt(0.0, QColor(int(14 + 6 * t), int(46 + 44 * t), int(64 + 44 * t), 240))
+        bg.setColorAt(1.0, QColor(int(10 + 4 * t), int(30 + 34 * t), int(48 + 42 * t), 245))
+        p.fillPath(pill, QBrush(bg))
 
-        if t > 0.02:
-            rad = QRadialGradient(QPointF((arc_left_x + tip_x) * 0.5, cy), (tip_x - arc_left_x) * 0.55)
-            rad.setColorAt(0.0, QColor(10, 200, 185, int(74 * t)))
-            rad.setColorAt(1.0, QColor(10, 200, 185, 0))
-            p.save()
-            p.setClipPath(chevron)
-            p.fillRect(QRectF(arc_left_x, top_y, tip_x - arc_left_x, bot_y - top_y), QBrush(rad))
-            p.restore()
-
-        # Inner top specular bevel + bottom recessed shadow
+        # Subtle inner top glass highlight
         p.save()
-        p.setClipPath(chevron)
-        p.setPen(QPen(QColor(210, 250, 250, int(40 + 45 * t)), 1.0))
-        p.drawLine(QPointF(arc_left_x + 2, top_y + 1.5), QPointF(shoulder_x, top_y + 1.5))
-        p.setPen(QPen(QColor(0, 0, 0, 130), 1.5))
-        p.drawLine(QPointF(arc_left_x + 2, bot_y - 1.5), QPointF(shoulder_x, bot_y - 1.5))
+        p.setClipPath(pill)
+        p.setPen(QPen(QColor(255, 255, 255, int(24 + 30 * t)), 1.0))
+        p.drawLine(QPointF(rect.left() + 8.0, rect.top() + 1.0), QPointF(rect.right() - 8.0, rect.top() + 1.0))
         p.restore()
 
-        self._draw_sheen(
-            p,
-            chevron,
-            QRectF(arc_left_x, top_y, tip_x - arc_left_x, bot_y - top_y),
-            QColor("#8CF7EE"),
-        )
+        self._draw_sheen(p, pill, rect, QColor("#99F6E4"))
 
-        rim = QLinearGradient(0.0, top_y, 0.0, bot_y)
-        rim.setColorAt(0.0, QColor("#7CF8EE" if t > 0.4 else "#4DE0D6"))
-        rim.setColorAt(0.45, QColor("#0AC8B9"))
-        rim.setColorAt(1.0, QColor("#04728F"))
-        p.setPen(QPen(QBrush(rim), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap, Qt.PenJoinStyle.MiterJoin))
-        p.drawPath(chevron)
+        rim = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
+        rim.setColorAt(0.0, QColor("#5EEAD4" if t > 0.4 else "#2DD4BF"))
+        rim.setColorAt(1.0, QColor("#38BDF8" if t > 0.4 else "#0284C7"))
+        p.setPen(QPen(QBrush(rim), 1.35))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(pill)
 
-        # 4. Left circular Hextech emblem overlapping the concave arc
-        aura = QRadialGradient(QPointF(24.0, h * 0.5), 25.0)
-        aura.setColorAt(0.0, QColor(10, 200, 185, int(90 + 80 * t)))
-        aura.setColorAt(0.65, QColor(3, 151, 171, int(35 + 45 * t)))
+        # Left circular app emblem with subtle cyan ambient halo
+        emblem_cx, emblem_cy = 22.0, h * 0.5 + sink * 0.4
+        aura = QRadialGradient(QPointF(emblem_cx, emblem_cy), 18.0)
+        aura.setColorAt(0.0, QColor(45, 212, 191, int(64 + 55 * t)))
         aura.setColorAt(1.0, QColor(0, 0, 0, 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(aura))
-        p.drawEllipse(QPointF(24.0, h * 0.5), 25.0, 25.0)
-        p.drawPixmap(2, int(round((h - 44) * 0.5)), self._emblem)
+        p.drawEllipse(QPointF(emblem_cx, emblem_cy), 18.0, 18.0)
+        p.drawPixmap(8, int(round((h - 28) * 0.5 + sink * 0.4)), self._emblem)
 
-        # 5. Pure sculpted Cinzel serif for ASCII/PLAY, or crisp bold sans-serif for Chinese
-        is_ascii = self.text().isascii()
-        font = latin_serif_font(13, bold=True, letter_spacing=3.2) if is_ascii else display_font(12, bold=True, letter_spacing=1.8)
+        font = display_font(11, bold=True, letter_spacing=0.6)
         p.setFont(font)
-        text_rect = QRectF(arc_left_x + 12.0, top_y, shoulder_x - arc_left_x - 6.0, bot_y - top_y)
-        p.setPen(QColor(1, 10, 19, 225))
-        p.drawText(text_rect.translated(0.0, 1.5), Qt.AlignmentFlag.AlignCenter, self.text())
-        p.setPen(QColor("#FFFFFF") if t > 0.55 else QColor("#F0E6D2"))
+        text_rect = QRectF(40.0, rect.top(), w - 48.0, rect.height())
+        p.setPen(QColor("#FFFFFF") if t > 0.45 else QColor("#F1F5F9"))
         p.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.text())
         p.end()
 
 
 class HextechActionButton(_AnimatedHextechButton):
-    """Single-contour chamfered LoL Hextech metallic button (cyan primary or antique-gold secondary)."""
+    """Modern rounded esports-UI button (cyan gradient primary or elevated dark-slate secondary)."""
 
     def __init__(
         self,
@@ -248,8 +192,7 @@ class HextechActionButton(_AnimatedHextechButton):
         self.pointed_right = pointed_right
         self._font_pt: int | None = None
         self.setFixedHeight(height)
-        extra_tip = 14 if pointed_right else 0
-        self.setMinimumWidth(max(84 + extra_tip, len(text) * 14 + 34 + extra_tip))
+        self.setMinimumWidth(max(74, len(text) * 13 + 28))
 
     def set_scaled_metrics(
         self,
@@ -276,103 +219,68 @@ class HextechActionButton(_AnimatedHextechButton):
         sink = 1.0 if self._press_t > 0.5 else 0.0
         is_cyan = self.variant == "cyan"
 
-        m = 1.5
-        top_y = m + sink * 0.5
-        bot_y = h - m - 1.5 + sink * 0.5
-        left_x = m
-        right_x = w - m
-        mid_y = (top_y + bot_y) * 0.5
-
+        rect = QRectF(1.0, 1.0 + sink * 0.5, w - 2.0, h - 2.5)
+        radius = min(8.0, max(5.0, rect.height() * 0.26))
         path = QPainterPath()
-        if self.pointed_right:
-            tip = min(18.0, max(11.0, h * 0.36))
-            path.moveTo(left_x, top_y)
-            path.lineTo(right_x - tip, top_y)
-            path.lineTo(right_x, mid_y)
-            path.lineTo(right_x - tip, bot_y)
-            path.lineTo(left_x, bot_y)
-            path.closeSubpath()
-        else:
-            c = 3.5
-            path.moveTo(left_x + c, top_y)
-            path.lineTo(right_x - c, top_y)
-            path.lineTo(right_x, top_y + c)
-            path.lineTo(right_x, bot_y - c)
-            path.lineTo(right_x - c, bot_y)
-            path.lineTo(left_x + c, bot_y)
-            path.lineTo(left_x, bot_y - c)
-            path.lineTo(left_x, top_y + c)
-            path.closeSubpath()
+        path.addRoundedRect(rect, radius, radius)
 
-        # Shape-matched drop shadow (follows chamfered contour; no outer rectangular box)
-        p.save()
-        p.translate(0.0, 1.5)
-        p.fillPath(path, QColor(0, 0, 0, 125))
-        p.restore()
-
-        if t > 0.02:
-            aura_c = QColor(10, 200, 185, int(68 * t)) if is_cyan else QColor(200, 170, 110, int(58 * t))
-            p.setPen(QPen(aura_c, 3.2))
+        if t > 0.02 and is_cyan:
+            p.setPen(QPen(QColor(45, 212, 191, int(52 * t)), 3.0))
             p.drawPath(path)
 
-        grad = QLinearGradient(0.0, top_y, 0.0, bot_y)
+        grad = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
         if is_cyan:
-            grad.setColorAt(0.0, QColor(int(24 + 14 * t), int(46 + 34 * t), int(58 + 40 * t)))
-            grad.setColorAt(1.0, QColor(int(12 + 8 * t), int(26 + 22 * t), int(36 + 28 * t)))
+            grad.setColorAt(0.0, QColor(int(13 + 12 * t), int(148 + 36 * t), int(136 + 34 * t)))
+            grad.setColorAt(1.0, QColor(int(8 + 8 * t), int(126 + 36 * t), int(164 + 34 * t)))
         else:
-            grad.setColorAt(0.0, QColor(int(34 + 18 * t), int(42 + 18 * t), int(50 + 12 * t)))
-            grad.setColorAt(1.0, QColor(int(18 + 10 * t), int(23 + 10 * t), int(30 + 6 * t)))
+            grad.setColorAt(0.0, QColor(int(26 + 12 * t), int(35 + 16 * t), int(53 + 20 * t), 240))
+            grad.setColorAt(1.0, QColor(int(18 + 10 * t), int(25 + 14 * t), int(40 + 18 * t), 245))
         p.fillPath(path, QBrush(grad))
 
+        # Subtle top glass edge
         p.save()
         p.setClipPath(path)
-        p.setPen(QPen(QColor(255, 248, 232, int(32 + 42 * t)), 1.0))
-        p.drawLine(QPointF(left_x + 2, top_y + 1.2), QPointF(right_x - 2, top_y + 1.2))
-        p.setPen(QPen(QColor(0, 0, 0, 125), 1.4))
-        p.drawLine(QPointF(left_x + 2, bot_y - 1.2), QPointF(right_x - 2, bot_y - 1.2))
+        p.setPen(QPen(QColor(255, 255, 255, int((38 if is_cyan else 18) + 28 * t)), 1.0))
+        p.drawLine(QPointF(rect.left() + radius, rect.top() + 0.8), QPointF(rect.right() - radius, rect.top() + 0.8))
         p.restore()
 
         self._draw_sheen(
             p,
             path,
-            QRectF(left_x, top_y, right_x - left_x, bot_y - top_y),
-            QColor("#8CF7EE") if is_cyan else QColor("#F5E2B8"),
+            rect,
+            QColor("#CCFBF1") if is_cyan else QColor("#BAE6FD"),
         )
 
-        b_grad = QLinearGradient(0.0, top_y, 0.0, bot_y)
         if is_cyan:
-            b_grad.setColorAt(0.0, QColor("#74F5EA" if t > 0.4 else "#3EDAD0"))
-            b_grad.setColorAt(0.5, QColor("#0AC8B9"))
-            b_grad.setColorAt(1.0, QColor("#037692"))
+            b_color = QColor(94, 234, 212, int(155 + 85 * t))
         else:
-            b_grad.setColorAt(0.0, QColor("#F5E4C3" if t > 0.4 else "#D3B67A"))
-            b_grad.setColorAt(0.5, QColor("#B9924A"))
-            b_grad.setColorAt(1.0, QColor("#6E5222"))
-        p.setPen(QPen(QBrush(b_grad), 1.9))
+            b_color = QColor(
+                int(148 + (56 - 148) * t),
+                int(163 + (189 - 163) * t),
+                int(184 + (248 - 184) * t),
+                int(58 + 115 * t),
+            )
+        p.setPen(QPen(b_color, 1.15))
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
 
-        pt = self._font_pt if self._font_pt is not None else (10 if h < 30 else 11)
-        font = display_font(pt, bold=True, letter_spacing=1.0)
+        pt = self._font_pt if self._font_pt is not None else (9 if h < 28 else 10)
+        font = display_font(pt, bold=True, letter_spacing=0.4)
         p.setFont(font)
-        right_inset = (min(20.0, max(14.0, h * 0.42)) if self.pointed_right else 8.0)
-        t_rect = QRectF(left_x + 4.0, top_y, right_x - left_x - right_inset, bot_y - top_y)
-        p.setPen(QColor(1, 10, 19, 215))
-        p.drawText(t_rect.translated(0.0, 1.2), Qt.AlignmentFlag.AlignCenter, self.text())
-        p.setPen(QColor("#FFFFFF") if t > 0.55 else QColor("#F0E6D2"))
+        t_rect = QRectF(rect.left() + 6.0, rect.top(), rect.width() - 12.0, rect.height())
+        p.setPen(QColor("#FFFFFF") if (is_cyan or t > 0.5) else QColor("#E2E8F0"))
         p.drawText(t_rect, Qt.AlignmentFlag.AlignCenter, self.text())
         p.end()
 
 
 class HextechNavButton(_AnimatedHextechButton):
-    """Exact replica of CN LoL Client top nav tabs (主页 / 经典模式 / 云顶之弈):
-    top double-chevron golden V-arrow on active + bottom-up mist glow + bold sans-serif #C8AA6E -> #F0E6D2.
-    """
+    """Modern frosted pill topbar navigation tab with crisp bottom cyan active indicator."""
 
     def __init__(self, text: str, active: bool = False, parent=None) -> None:
         super().__init__(text, parent)
         self._active = active
-        self.setFixedHeight(64)
-        self.setMinimumWidth(104)
+        self.setFixedHeight(38)
+        self.setMinimumWidth(max(74, len(text) * 14 + 26))
 
     def set_active(self, active: bool) -> None:
         if self._active != active:
@@ -385,53 +293,48 @@ class HextechNavButton(_AnimatedHextechButton):
         if not self.isEnabled():
             p.setOpacity(0.42)
         w, h = float(self.width()), float(self.height())
-        t = max(self._hover_t * 0.65, 1.0 if self._active else 0.0)
+        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
 
-        # Authentic LoL CN Client bottom-up misty illumination rectangle on active/hover
-        if t > 0.02:
-            mist = QLinearGradient(0.0, h, 0.0, h * 0.18)
-            mist.setColorAt(0.0, QColor(200, 188, 162, int(68 * t)))
-            mist.setColorAt(0.45, QColor(145, 145, 140, int(28 * t)))
-            mist.setColorAt(1.0, QColor(10, 20, 32, 0))
-            p.fillRect(QRectF(4.0, h * 0.16, w - 8.0, h * 0.84), QBrush(mist))
-
-        # Authentic top golden double-chevron downward V pointer above active tab (exact screenshot detail!)
         if self._active:
-            cx = w * 0.5
-            # Outer bronze V
-            p.setPen(QPen(QColor("#C89B3C"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap, Qt.PenJoinStyle.MiterJoin))
-            p.drawPolyline(QPolygonF([QPointF(cx - 11.0, 0.0), QPointF(cx, 10.5), QPointF(cx + 11.0, 0.0)]))
-            # Inner bright gold V
-            p.setPen(QPen(QColor("#F0E6D2"), 1.3))
-            p.drawPolyline(QPolygonF([QPointF(cx - 6.5, 0.0), QPointF(cx, 6.2), QPointF(cx + 6.5, 0.0)]))
+            pill = QPainterPath()
+            pill.addRoundedRect(rect, 9.0, 9.0)
+            p.fillPath(pill, QColor(20, 184, 166, 30))
+            p.setPen(QPen(QColor(45, 212, 191, 96), 1.0))
+            p.drawPath(pill)
 
-        # Crisp bold Chinese sans-serif matching 主页 / 经典模式 / 云顶之弈
-        font = display_font(13, bold=True, letter_spacing=1.2)
+            # Sleek glowing rounded bottom bar
+            bar_w = min(w - 22.0, max(22.0, w * 0.42))
+            bar_rect = QRectF((w - bar_w) * 0.5, h - 4.0, bar_w, 2.5)
+            bar_path = QPainterPath()
+            bar_path.addRoundedRect(bar_rect, 1.25, 1.25)
+            p.fillPath(bar_path, QColor("#2DD4BF"))
+        elif self._hover_t > 0.02:
+            pill = QPainterPath()
+            pill.addRoundedRect(rect, 9.0, 9.0)
+            p.fillPath(pill, QColor(148, 163, 184, int(24 * self._hover_t)))
+
+        font = display_font(11, bold=self._active, letter_spacing=0.4)
         p.setFont(font)
-        p.setPen(QColor(1, 10, 19, 210))
-        p.drawText(QRectF(0.0, 3.5, w, h - 2.0), Qt.AlignmentFlag.AlignCenter, self.text())
-
-        # Inactive tabs are warm antique gold (#C8AA6E), active/hover brighten to cream-white (#F0E6D2)
         if self._active:
-            fg = QColor("#F0E6D2")
+            fg = QColor("#F8FAFC")
         else:
-            r = int(200 + (240 - 200) * self._hover_t)
-            g = int(170 + (230 - 170) * self._hover_t)
-            b = int(110 + (210 - 110) * self._hover_t)
+            r = int(148 + (241 - 148) * self._hover_t)
+            g = int(163 + (245 - 163) * self._hover_t)
+            b = int(184 + (249 - 184) * self._hover_t)
             fg = QColor(r, g, b)
         p.setPen(fg)
-        p.drawText(QRectF(0.0, 2.0, w, h - 2.0), Qt.AlignmentFlag.AlignCenter, self.text())
+        p.drawText(QRectF(0.0, 0.0, w, h - (1.5 if self._active else 0.0)), Qt.AlignmentFlag.AlignCenter, self.text())
         p.end()
 
 
 class HextechModeTab(_AnimatedHextechButton):
-    """Sub-nav diamond mode selector replicating LoL's ◇ 极地大乱斗 / ◈ 海克斯大乱斗."""
+    """Modern segmented pill mode selector with subtle active dot indicator."""
 
     def __init__(self, text: str, active: bool = False, parent=None) -> None:
         super().__init__(text, parent)
         self._active = active
-        self.setFixedHeight(32)
-        self.setMinimumWidth(len(text) * 12 + 34)
+        self.setFixedHeight(28)
+        self.setMinimumWidth(len(text) * 11 + 30)
 
     def set_active(self, active: bool) -> None:
         self._active = active
@@ -443,48 +346,46 @@ class HextechModeTab(_AnimatedHextechButton):
         if not self.isEnabled():
             p.setOpacity(0.42)
         w, h = float(self.width()), float(self.height())
-        t = max(self._hover_t * 0.7, 1.0 if self._active else 0.0)
-
-        cx, cy = 11.0, h * 0.5
-        r_out = 5.2
-        outer_d = QPolygonF([
-            QPointF(cx, cy - r_out),
-            QPointF(cx + r_out, cy),
-            QPointF(cx, cy + r_out),
-            QPointF(cx - r_out, cy),
-        ])
-        p.setPen(QPen(QColor("#C8AA6E" if t > 0.3 else "#785A28"), 1.4))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPolygon(outer_d)
+        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        pill = QPainterPath()
+        pill.addRoundedRect(rect, 7.0, 7.0)
 
         if self._active:
-            r_in = 2.4
-            inner_d = QPolygonF([
-                QPointF(cx, cy - r_in),
-                QPointF(cx + r_in, cy),
-                QPointF(cx, cy + r_in),
-                QPointF(cx - r_in, cy),
-            ])
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#F0E6D2"))
-            p.drawPolygon(inner_d)
+            p.fillPath(pill, QColor(14, 165, 233, 30))
+            p.setPen(QPen(QColor(45, 212, 191, 130), 1.0))
+            p.drawPath(pill)
+        elif self._hover_t > 0.02:
+            p.fillPath(pill, QColor(148, 163, 184, int(20 * self._hover_t)))
+            p.setPen(QPen(QColor(148, 163, 184, int(45 * self._hover_t)), 1.0))
+            p.drawPath(pill)
 
-        font = display_font(10, bold=self._active, letter_spacing=0.6)
+        cx, cy = 12.0, h * 0.5
+        p.setPen(Qt.PenStyle.NoPen)
+        if self._active:
+            p.setBrush(QColor(45, 212, 191, 70))
+            p.drawEllipse(QPointF(cx, cy), 5.0, 5.0)
+            p.setBrush(QColor("#2DD4BF"))
+            p.drawEllipse(QPointF(cx, cy), 2.7, 2.7)
+        else:
+            p.setBrush(QColor(100, 116, 139, int(150 + 80 * self._hover_t)))
+            p.drawEllipse(QPointF(cx, cy), 2.2, 2.2)
+
+        font = display_font(10, bold=self._active, letter_spacing=0.3)
         p.setFont(font)
-        fg = QColor("#F0E6D2") if self._active else QColor(
-            int(175 + 65 * self._hover_t),
-            int(164 + 66 * self._hover_t),
-            int(138 + 72 * self._hover_t),
+        fg = QColor("#F8FAFC") if self._active else QColor(
+            int(148 + 80 * self._hover_t),
+            int(163 + 75 * self._hover_t),
+            int(184 + 65 * self._hover_t),
         )
         p.setPen(fg)
-        p.drawText(QRectF(23.0, 0.0, w - 24.0, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+        p.drawText(QRectF(22.0, 0.0, w - 28.0, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
         p.end()
 
 
 class HextechInteractiveCard(QFrame):
-    """Zero-lag tactile Hextech card with direct-painted metallic depth shadow and 60fps hover rim glow."""
+    """Modern dark-slate glass card with 10px rounded corners, crisp hairline border & 60fps hover accent."""
 
-    def __init__(self, accent_color: str = "#C8AA6E", parent=None) -> None:
+    def __init__(self, accent_color: str = "#2DD4BF", parent=None) -> None:
         super().__init__(parent)
         self._accent = QColor(accent_color)
         self._hover_t = 0.0
@@ -520,37 +421,47 @@ class HextechInteractiveCard(QFrame):
         w, h = float(self.width()), float(self.height())
         t = self._hover_t
 
-        # Crisp bottom/right cast depth shadow (direct paint, 0ms blur cost!)
-        p.fillRect(QRectF(2.0, h - 2.0, w - 2.0, 2.0), QColor(0, 0, 0, 130))
-        p.fillRect(QRectF(w - 2.0, 2.0, 2.0, h - 2.0), QColor(0, 0, 0, 95))
+        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        card_path = QPainterPath()
+        card_path.addRoundedRect(rect, 10.0, 10.0)
 
-        card_w, card_h = w - 2.0, h - 2.0
-        bg = QLinearGradient(0.0, 0.0, 0.0, card_h)
-        bg.setColorAt(0.0, QColor(int(14 + 10 * t), int(28 + 16 * t), int(46 + 20 * t), 228))
-        bg.setColorAt(1.0, QColor(int(7 + 6 * t), int(16 + 10 * t), int(28 + 14 * t), 234))
-        p.fillRect(QRectF(0.0, 0.0, card_w, card_h), QBrush(bg))
+        bg = QLinearGradient(0.0, 0.0, 0.0, h)
+        bg.setColorAt(0.0, QColor(int(18 + 7 * t), int(26 + 9 * t), int(43 + 13 * t), 232))
+        bg.setColorAt(1.0, QColor(int(13 + 5 * t), int(20 + 7 * t), int(34 + 10 * t), 240))
+        p.fillPath(card_path, QBrush(bg))
 
-        # Top subtle specular metallic bevel highlight
-        p.setPen(QPen(QColor(240, 230, 210, int(20 + 40 * t)), 1.0))
-        p.drawLine(QPointF(3.0, 1.0), QPointF(card_w - 2.0, 1.0))
+        # Soft left accent ambient wash on hover
+        p.save()
+        p.setClipPath(card_path)
+        if t > 0.03:
+            glow = QLinearGradient(0.0, 0.0, 72.0, 0.0)
+            glow.setColorAt(0.0, QColor(self._accent.red(), self._accent.green(), self._accent.blue(), int(36 * t)))
+            glow.setColorAt(1.0, QColor(self._accent.red(), self._accent.green(), self._accent.blue(), 0))
+            p.fillRect(QRectF(0.0, 0.0, 72.0, h), QBrush(glow))
 
-        # Outer bronze-gold border brightening smoothly on hover
+        # Crisp top subtle glass specular hairline
+        p.setPen(QPen(QColor(255, 255, 255, int(14 + 20 * t)), 1.0))
+        p.drawLine(QPointF(12.0, 1.0), QPointF(w - 12.0, 1.0))
+        p.restore()
+
+        # Subtle modern slate border transitioning gently toward accent on hover
+        ar, ag, ab = self._accent.red(), self._accent.green(), self._accent.blue()
         border_c = QColor(
-            int(120 + (200 - 120) * t),
-            int(90 + (170 - 90) * t),
-            int(40 + (110 - 40) * t),
-            int(145 + 105 * t),
+            int(148 + (ar - 148) * 0.65 * t),
+            int(163 + (ag - 163) * 0.65 * t),
+            int(184 + (ab - 184) * 0.65 * t),
+            int(36 + 96 * t),
         )
         p.setPen(QPen(border_c, 1.0))
-        p.drawRect(QRectF(0.5, 0.5, card_w - 1.0, card_h - 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(card_path)
 
-        # Left rarity/accent metallic bar with subtle glow
-        p.fillRect(QRectF(0.0, 0.0, 3.2, card_h), self._accent)
-        if t > 0.05:
-            glow = QLinearGradient(3.0, 0.0, 48.0, 0.0)
-            glow.setColorAt(0.0, QColor(self._accent.red(), self._accent.green(), self._accent.blue(), int(52 * t)))
-            glow.setColorAt(1.0, QColor(self._accent.red(), self._accent.green(), self._accent.blue(), 0))
-            p.fillRect(QRectF(3.0, 1.0, 46.0, card_h - 2.0), QBrush(glow))
+        # Modern inset rounded vertical accent pill on the left
+        inset = min(10.0, max(5.0, h * 0.16))
+        if h > inset * 2.0 + 4.0:
+            pill = QPainterPath()
+            pill.addRoundedRect(QRectF(1.5, inset, 3.0, h - inset * 2.0), 1.5, 1.5)
+            p.fillPath(pill, QColor(ar, ag, ab, int(185 + 70 * t)))
         p.end()
 
 
@@ -696,10 +607,12 @@ class HextechPulseFrame(QFrame):
         w, h = float(self.width()), float(self.height())
         t = self._pulse_t
         c = self._pulse_color
-        p.fillRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), QColor(c.red(), c.green(), c.blue(), int(38 * t)))
-        p.setPen(QPen(QColor(c.red(), c.green(), c.blue(), int(225 * t)), 2.0))
+        pulse_path = QPainterPath()
+        pulse_path.addRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), 8.0, 8.0)
+        p.fillPath(pulse_path, QColor(c.red(), c.green(), c.blue(), int(38 * t)))
+        p.setPen(QPen(QColor(c.red(), c.green(), c.blue(), int(225 * t)), 1.8))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0))
+        p.drawPath(pulse_path)
         p.end()
 
 

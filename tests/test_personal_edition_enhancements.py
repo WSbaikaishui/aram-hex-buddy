@@ -964,3 +964,149 @@ def test_grievous_wounds_prefers_800g_component_over_full_item_early(tmp_path: P
     # Once player already holds 3916 (800G): core AP items outrank finishing Morello (3165)!
     _, recs_owned = optimize_next_items(store, "99", ("6655", "3916"), my_gold=2600.0, selected_augments=[], allies=allies, enemies=enemies, limit=6)
     assert recs_owned[0].item_id in ("4645", "3089")
+
+
+def test_lobby_scout_last_match_readonly_and_active_fallback() -> None:
+    from hex_helper.game.lobby_scout import (
+        scout_active_or_last_match_readonly,
+        scout_last_match_readonly,
+    )
+
+    class _FakeOutOfGameLcu:
+        def get_gameflow_session(self):
+            return None
+
+        def get_current_summoner(self):
+            return {"puuid": "me-1"}
+
+        def get_match_history(self, puuid: str, count: int = 15):
+            if puuid == "me-1":
+                return [
+                    {"gameId": 5001, "queueId": 2400, "gameCreation": 2000, "participants": [{"stats": {"win": True, "kills": 10, "deaths": 4, "assists": 12}}]},
+                    {"gameId": 4999, "queueId": 2400, "gameCreation": 1000, "participants": [{"stats": {"win": True, "kills": 8, "deaths": 3, "assists": 10}}]},
+                ]
+            if puuid in ("e1", "e2"):
+                # Share last game 5001 plus 2 earlier games (4800, 4801) -> genuine duo premade
+                return [
+                    {"gameId": 5001, "queueId": 2400, "gameCreation": 2000, "participants": [{"stats": {"win": False, "kills": 12, "deaths": 5, "assists": 8}}]},
+                    {"gameId": 4801, "queueId": 2400, "gameCreation": 1800, "participants": [{"stats": {"win": True, "kills": 14, "deaths": 3, "assists": 10}}]},
+                    {"gameId": 4800, "queueId": 2400, "gameCreation": 1500, "participants": [{"stats": {"win": True, "kills": 11, "deaths": 4, "assists": 9}}]},
+                ]
+            # e3 shares ONLY game 5001 and 1 extra game -> must NOT be falsely grouped with e1/e2
+            return [
+                {"gameId": 5001, "queueId": 2400, "gameCreation": 2000, "participants": [{"stats": {"win": False, "kills": 5, "deaths": 7, "assists": 8}}]},
+                {"gameId": 4801, "queueId": 2400, "gameCreation": 1800, "participants": [{"stats": {"win": False, "kills": 4, "deaths": 6, "assists": 7}}]},
+            ]
+
+        def get_match_history_game_detail(self, game_id: int):
+            assert game_id == 5001
+            return {
+                "gameId": 5001,
+                "participantIdentities": [
+                    {"participantId": 1, "player": {"puuid": "me-1", "gameName": "我方主力"}},
+                    {"participantId": 2, "player": {"puuid": "a2", "gameName": "队友B"}},
+                    {"participantId": 6, "player": {"puuid": "e1", "gameName": "敌方大腿"}},
+                    {"participantId": 7, "player": {"puuid": "e2", "gameName": "敌方双排"}},
+                    {"participantId": 8, "player": {"puuid": "e3", "gameName": "敌方路人"}},
+                ],
+                "participants": [
+                    {"participantId": 1, "teamId": 200, "championId": 120},
+                    {"participantId": 2, "teamId": 200, "championId": 236},
+                    {"participantId": 6, "teamId": 100, "championId": 134},
+                    {"participantId": 7, "teamId": 100, "championId": 55},
+                    {"participantId": 8, "teamId": 100, "championId": 1},
+                ],
+            }
+
+        def get_ranked_stats(self, puuid: str):
+            tiers = {
+                "me-1": {"queueMap": {"RANKED_SOLO_5x5": {"tier": "DIAMOND", "division": "II"}}},
+                "e1": {"queueMap": {"RANKED_SOLO_5x5": {"tier": "MASTER", "division": "I"}}},
+                "e2": {"queueMap": {"RANKED_SOLO_5x5": {"tier": "EMERALD", "division": "I"}}},
+            }
+            return tiers.get(puuid)
+
+    lcu = _FakeOutOfGameLcu()
+    snap = scout_last_match_readonly(lcu, store=None, pace_s=0.0)  # type: ignore[arg-type]
+    assert snap is not None
+    # Local player me-1 is on teamId=200 (CHAOS), so enemies are teamId=100 (ORDER)
+    assert len(snap.my_team) == 2
+    assert len(snap.enemy_team) == 3
+    assert any(c.puuid == "me-1" for c in snap.my_team)
+    e1 = next(c for c in snap.enemy_team if c.puuid == "e1")
+    e2 = next(c for c in snap.enemy_team if c.puuid == "e2")
+    e3 = next(c for c in snap.enemy_team if c.puuid == "e3")
+    assert e1.hex_rating >= 2800
+    assert e1.premade_group != "" and e1.premade_group == e2.premade_group
+    # e3 only shared 1 game outside the reviewed match 5001 -> NOT grouped as premade
+    assert e3.premade_group == ""
+
+    snap2, source = scout_active_or_last_match_readonly(lcu, store=None, pace_s=0.0)  # type: ignore[arg-type]
+    assert snap2 is not None
+    assert source == "last_match"
+
+
+def test_lookup_window_hidden_mmr_tab_and_settings_layout_940x610() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from hex_helper.config import AppConfig
+    from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
+    from hex_helper.ui.lookup_window import LookupWindow
+
+    app = QApplication.instance() or QApplication([])
+    refresh_calls: list[bool] = []
+    lw = LookupWindow(
+        cfg=AppConfig(),
+        on_refresh_lobby_scout=lambda: refresh_calls.append(True),
+    )
+    try:
+        assert len(lw.nav_btns) == 5
+        assert lw.nav_btns[4].text() == "十人隐藏分"
+        assert lw.pages.count() == 5
+
+        # Switching to Tab 4 auto-triggers initial scout refresh once
+        lw.resize(940, 610)
+        lw._switch_page(4, force=True)
+        lw._stop_page_fade_anim()
+        lw.show()
+        app.processEvents()
+        assert len(refresh_calls) == 1
+        assert lw.scout_refresh_btn.isEnabled() is False
+
+        snap = LobbyScoutSnapshot(
+            my_team=(
+                PlayerScoutCard("a1", "我方一号", "120", "战争之影", "ORDER", 2600, "翡翠一", 0.60, 15, 3.8, "3连胜", "", False, False, False, 2560),
+            ),
+            enemy_team=(
+                PlayerScoutCard("e1", "敌方大腿", "134", "暗黑元首", "CHAOS", 3100, "钻一", 0.73, 15, 4.9, "6连胜", "车队A", False, True, False, 2910),
+                PlayerScoutCard("e2", "敌方路人", "55", "不祥之刃", "CHAOS", 0, "暂无评分", 0.0, 0, 0.0, "", "车队A", True, False, True, 2200),
+            ),
+            mvp_card=PlayerScoutCard("e1", "敌方大腿", "134", "暗黑元首", "CHAOS", 3100, "钻一", 0.73, 15, 4.9, "6连胜", "车队A", False, True, False, 2910),
+            mvp_lead_gap=500,
+            top_enemy_card=PlayerScoutCard("e1", "敌方大腿", "134", "暗黑元首", "CHAOS", 3100, "钻一", 0.73, 15, 4.9, "6连胜", "车队A", False, True, False, 2910),
+            premade_notes=("敌方2人车队(暗黑元首+不祥之刃)",),
+            degraded_count=1,
+        )
+        lw.set_lobby_scout(snap, source="last_match")
+        app.processEvents()
+
+        assert lw.scout_refresh_btn.isEnabled() is True
+        assert "上局" in lw.scout_source_badge.text()
+        assert lw.scout_enemy_avg_lbl.text() == "3100"
+        assert lw.scout_ally_avg_lbl.text() == "2600"
+        assert lw.scout_gap_lbl.text() == "-500"
+        assert "暗黑元首" in lw.scout_insight_lbl.text()
+
+        # Verify Tab 3 (Settings) has zero overlap between screen_recording_chk, drawer_build_recs_chk, and client_locale_combo at 940x610
+        lw._switch_page(3, force=True)
+        lw._stop_page_fade_anim()
+        app.processEvents()
+        g_rec = lw.screen_recording_chk.geometry()
+        g_bdr = lw.drawer_build_recs_chk.geometry()
+        g_loc = lw.client_locale_combo.geometry()
+        assert not g_rec.intersects(g_bdr)
+        assert not g_bdr.intersects(g_loc)
+        assert lw.diag_text.height() >= 80
+    finally:
+        lw.close()
+        app.processEvents()

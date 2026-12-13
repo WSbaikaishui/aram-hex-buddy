@@ -262,7 +262,7 @@ class AppConfig:
     lockfile_path: str = ""
     lol_install_dir: str = ""
     first_run_completed: bool = False
-    auto_peek_on_death: bool = True
+    auto_peek_on_death: bool = False
     force_all_modes: bool = False
     bridge_enabled: bool = field(default_factory=_default_bridge_enabled)
     bridge_port: int = 18421

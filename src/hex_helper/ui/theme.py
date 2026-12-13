@@ -402,7 +402,7 @@ def tier_badge_qss(tier: str) -> str:
     bg, fg, border = TIER_STYLES.get(tier, TIER_STYLES["?"])
     return (
         f"background-color: {bg}; color: {fg}; border: 1px solid {border}; "
-        "border-radius: 2px; padding: 1px 5px; font-weight: bold;"
+        "border-radius: 5px; padding: 2px 6px; font-weight: bold;"
     )
 
 
