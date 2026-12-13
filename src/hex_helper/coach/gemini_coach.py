@@ -3554,14 +3554,14 @@ def _is_transient_connection_error(exc: Exception) -> bool:
 class GeminiCoachClient:
     """Persistent-connection wrapper around the official google-genai Interactions API with proxy routing."""
 
-    def __init__(self, client_factory: Callable[[str, str, float], Any] | None = None) -> None:
+    def __init__(self, client_factory: Callable[..., Any] | None = None) -> None:
         self._client_factory = client_factory
         self._pool_lock = threading.Lock()
-        self._cached_key: tuple[str, str, int] | None = None
+        self._cached_key: tuple[str, str, str, int] | None = None
         self._cached_client: Any = None
 
     @staticmethod
-    def _default_client_factory(api_key: str, proxy_url: str, timeout_s: float) -> Any:
+    def _default_client_factory(api_key: str, proxy_url: str, timeout_s: float, base_url: str = "") -> Any:
         from google import genai
         from google.genai import types
 
@@ -3569,6 +3569,9 @@ class GeminiCoachClient:
         clean_proxy = (proxy_url or "").strip()
         if clean_proxy:
             http_kwargs["client_args"] = {"proxy": clean_proxy}
+        clean_base_url = (base_url or "").strip().rstrip("/")
+        if clean_base_url:
+            http_kwargs["base_url"] = clean_base_url
         return genai.Client(
             api_key=api_key.strip(),
             http_options=types.HttpOptions(**http_kwargs),
@@ -3583,9 +3586,12 @@ class GeminiCoachClient:
             except Exception:
                 pass
 
-    def _get_pooled_client(self, api_key: str, proxy_url: str, timeout_s: float) -> tuple[Any, bool]:
+    def _get_pooled_client(
+        self, api_key: str, proxy_url: str, timeout_s: float, base_url: str = ""
+    ) -> tuple[Any, bool]:
         """Return (client, reused_from_pool), keeping TLS/HTTP2 tunnel warm across match events."""
-        key = (api_key.strip(), (proxy_url or "").strip(), int(round(timeout_s)))
+        clean_base_url = (base_url or "").strip().rstrip("/")
+        key = (api_key.strip(), (proxy_url or "").strip(), clean_base_url, int(round(timeout_s)))
         with self._pool_lock:
             if self._cached_client is not None and self._cached_key == key:
                 return self._cached_client, True
@@ -3595,8 +3601,16 @@ class GeminiCoachClient:
         if old is not None:
             self._safe_close(old)
 
-        factory = self._client_factory or self._default_client_factory
-        fresh = factory(key[0], key[1], float(timeout_s))
+        if self._client_factory is not None:
+            if clean_base_url:
+                try:
+                    fresh = self._client_factory(key[0], key[1], float(timeout_s), clean_base_url)
+                except TypeError:
+                    fresh = self._client_factory(key[0], key[1], float(timeout_s))
+            else:
+                fresh = self._client_factory(key[0], key[1], float(timeout_s))
+        else:
+            fresh = self._default_client_factory(key[0], key[1], float(timeout_s), clean_base_url)
         redundant: Any = None
         with self._pool_lock:
             if self._cached_client is not None and self._cached_key == key:
@@ -3634,15 +3648,16 @@ class GeminiCoachClient:
         proxy_url: str,
         timeout_s: float,
         create_kwargs: dict[str, Any],
+        base_url: str = "",
     ) -> Any:
-        client, reused = self._get_pooled_client(api_key, proxy_url, timeout_s)
+        client, reused = self._get_pooled_client(api_key, proxy_url, timeout_s, base_url=base_url)
         try:
             return client.interactions.create(**create_kwargs)
         except Exception as exc:
             if reused and _is_transient_connection_error(exc):
                 logger.info("Pooled Gemini socket reset (%s); reconnecting once", type(exc).__name__)
                 self._evict_client(client)
-                fresh, _ = self._get_pooled_client(api_key, proxy_url, timeout_s)
+                fresh, _ = self._get_pooled_client(api_key, proxy_url, timeout_s, base_url=base_url)
                 return fresh.interactions.create(**create_kwargs)
             raise
 
@@ -3656,6 +3671,7 @@ class GeminiCoachClient:
         thinking_level: str = "medium",
         adaptive_thinking: bool = True,
         proxy_url: str = "",
+        base_url: str = "",
         timeout_s: float | None = None,
         fast_picker_model: str = "",
         use_fast_picker_payload: bool | None = None,
@@ -3731,6 +3747,7 @@ class GeminiCoachClient:
                 proxy_url=proxy_url,
                 timeout_s=pool_timeout_s,
                 create_kwargs=create_kwargs,
+                base_url=base_url,
             )
         except Exception as exc:
             if eff_thinking == "minimal" and _is_thinking_level_400_error(exc):
@@ -3747,6 +3764,7 @@ class GeminiCoachClient:
                     proxy_url=proxy_url,
                     timeout_s=pool_timeout_s,
                     create_kwargs=retry_kwargs,
+                    base_url=base_url,
                 )
             else:
                 raise
@@ -3794,6 +3812,7 @@ class GeminiCoachClient:
         thinking_level: str = "medium",
         adaptive_thinking: bool = True,
         proxy_url: str = "",
+        base_url: str = "",
         timeout_s: float = 45.0,
     ) -> tuple[bool, str, int]:
         """Run a real API roundtrip verifying API key, proxy, model, and warming up the connection pool."""
@@ -3839,6 +3858,7 @@ class GeminiCoachClient:
                     proxy_url=proxy_url,
                     timeout_s=timeout_s,
                     create_kwargs=create_kwargs,
+                    base_url=base_url,
                 )
             except Exception as exc:
                 if eff_thinking == "minimal" and _is_thinking_level_400_error(exc):
@@ -3855,6 +3875,7 @@ class GeminiCoachClient:
                         proxy_url=proxy_url,
                         timeout_s=timeout_s,
                         create_kwargs=retry_kwargs,
+                        base_url=base_url,
                     )
                 else:
                     raise
@@ -3897,6 +3918,7 @@ class _PendingGeminiJob:
     thinking_level: str
     adaptive_thinking: bool
     proxy_url: str
+    base_url: str = ""
     gen: int = 0
     lane: str = ""
     fast_picker_model: str = ""
@@ -4026,6 +4048,7 @@ class GeminiCoachWorker:
         thinking_level: str,
         adaptive_thinking: bool = True,
         proxy_url: str,
+        base_url: str = "",
         fast_picker_model: str = "",
         use_fast_picker_payload: bool | None = None,
         fast_death: bool = False,
@@ -4046,6 +4069,7 @@ class GeminiCoachWorker:
                 thinking_level=thinking_level,
                 adaptive_thinking=adaptive_thinking,
                 proxy_url=proxy_url,
+                base_url=base_url,
                 gen=gen,
                 lane=lane,
                 fast_picker_model=fast_picker_model,
@@ -4139,6 +4163,8 @@ class GeminiCoachWorker:
                 "adaptive_thinking": job.adaptive_thinking,
                 "proxy_url": job.proxy_url,
             }
+            if job.base_url:
+                advise_kwargs["base_url"] = job.base_url
             if job.fast_picker_model:
                 advise_kwargs["fast_picker_model"] = job.fast_picker_model
             if job.use_fast_picker_payload is not None:

@@ -449,6 +449,7 @@ class LookupWindow(QWidget):
         # Dev-only references (kept None in commercial mode so zero API/proxy widgets exist)
         self.gemini_config_card = None
         self.gemini_key_edit = None
+        self.gemini_base_url_edit = None
         self.gemini_model_combo = None
         self.gemini_thinking_combo = None
         self.coach_mode_combo = None
@@ -1331,6 +1332,16 @@ class LookupWindow(QWidget):
         row2.addWidget(save_gemini_btn)
         row2.addWidget(self.test_gemini_btn)
         gl.addLayout(row2)
+
+        row_base = QHBoxLayout()
+        row_base.setSpacing(8)
+        b_lbl = QLabel("Gemini 接口地址（可选）：")
+        b_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
+        self.gemini_base_url_edit = QLineEdit(getattr(self._cfg, "gemini_base_url", ""))
+        self.gemini_base_url_edit.setPlaceholderText("留空走 Google 官方直连；填中转/反代地址如 https://your-relay.example.com（也可设 GEMINI_BASE_URL）")
+        row_base.addWidget(b_lbl)
+        row_base.addWidget(self.gemini_base_url_edit, 1)
+        gl.addLayout(row_base)
 
         self.gemini_adaptive_chk = QCheckBox(
             "分场景自适应思考提速（三选一 low 极速 · 阵亡/选牌 medium 均衡 · 按 F6 用上方设定档位，并复用长连接）"
@@ -2789,6 +2800,8 @@ class LookupWindow(QWidget):
             self._cfg.coach_mode = str(self.coach_mode_combo.currentData() or "auto")
         if self.gemini_key_edit is not None:
             self._cfg.gemini_api_key = self.gemini_key_edit.text().strip()
+        if self.gemini_base_url_edit is not None:
+            self._cfg.gemini_base_url = self.gemini_base_url_edit.text().strip().rstrip("/")
         if self.gemini_model_combo is not None:
             self._cfg.gemini_model = self.gemini_model_combo.currentText().strip() or "gemini-4-hydrogen"
         if self.gemini_thinking_combo is not None:

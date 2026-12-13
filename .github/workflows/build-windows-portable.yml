@@ -1,0 +1,93 @@
+name: Build Windows Portable (Personal Edition)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. 1.6.0-personal)"
+        required: false
+        default: "1.6.0-personal"
+  push:
+    branches: ["main", "main-custom"]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" pyinstaller
+
+      - name: Run client pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pytest tests/test_personal_edition_enhancements.py tests/test_gemini_coach.py tests/test_coach_payload_and_cloud_evolution.py tests/test_v158_legacy_telemetry_notice.py tests/test_config.py tests/test_v156_p2_drawer_and_overlay.py tests/test_v156_p2_scoring_engine.py tests/test_v156_p2_vision.py tests/test_v158_high_band_split_ui.py tests/test_uninstall_safety.py -q
+
+      - name: Hydrate latest aramhex-data (16.24+) into seed cache
+        run: |
+          python scripts/prepare_bundled_seed.py --out-dir build/seed_cache
+
+      - name: Resolve build version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}") {
+            $v = "${{ inputs.version }}"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $v = "1.6.0-personal"
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows portable zip (dev/personal edition with direct Gemini)
+        run: |
+          python scripts/build_windows_release.py `
+            --version "${{ steps.ver.outputs.version }}" `
+            --edition dev `
+            --seed-cache-dir build/seed_cache `
+            --skip-clean-verify
+
+      - name: Compute SHA-256 checksum
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path dist -Filter "HexHelper_v*_win64_portable.zip" | Select-Object -First 1
+          if (-not $zip) { throw "Portable zip not found in dist/" }
+          $hash = (Get-FileHash -Path $zip.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($zip.Name)" | Out-File -FilePath "$($zip.FullName).sha256" -Encoding ascii
+          Write-Host "Built $($zip.Name) SHA256=$hash"
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HexHelper-win64-portable-${{ steps.ver.outputs.version }}
+          path: |
+            dist/HexHelper_v*_win64_portable.zip
+            dist/HexHelper_v*_win64_portable.zip.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/HexHelper_v*_win64_portable.zip
+            dist/HexHelper_v*_win64_portable.zip.sha256
+          generate_release_notes: true

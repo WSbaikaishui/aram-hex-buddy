@@ -56,8 +56,11 @@ def test_user_agreement_v158_keywords_and_typography() -> None:
 
 
 def test_should_show_legacy_telemetry_notice_boundaries() -> None:
-    cfg = AppConfig()
-    assert cfg.telemetry_enabled is True
+    default_cfg = AppConfig()
+    assert default_cfg.telemetry_enabled is False
+    assert should_show_legacy_telemetry_notice(default_cfg, None) is False
+
+    cfg = AppConfig(telemetry_enabled=True)
     assert LEGACY_TELEMETRY_NOTICE_ID not in cfg.acknowledged_notices
 
     # 1. Guest / unauthenticated or legacy registered user without acknowledgement -> True
@@ -71,7 +74,7 @@ def test_should_show_legacy_telemetry_notice_boundaries() -> None:
     assert should_show_legacy_telemetry_notice(cfg_disabled, {"terms_version": "v1.5.6-202612"}) is False
 
     # 3. Already acknowledged in config -> False
-    cfg_acked = AppConfig(acknowledged_notices=[LEGACY_TELEMETRY_NOTICE_ID])
+    cfg_acked = AppConfig(telemetry_enabled=True, acknowledged_notices=[LEGACY_TELEMETRY_NOTICE_ID])
     assert should_show_legacy_telemetry_notice(cfg_acked, None) is False
     assert should_show_legacy_telemetry_notice(cfg_acked, {"terms_version": "v1.5.6-202612"}) is False
 

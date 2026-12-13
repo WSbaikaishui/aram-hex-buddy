@@ -73,6 +73,7 @@ hiddenimports = [
     "hex_helper.ui.recap_palette",
     "hex_helper.ui.recap_templates_new",
     "hex_helper.ui.recap_dialog",
+    "hex_helper.scoring.stat_anvil",
 ]
 
 winrt_datas, winrt_bins, winrt_hidden = collect_all("winrt")
@@ -80,14 +81,30 @@ datas += winrt_datas
 binaries += winrt_bins
 hiddenimports += winrt_hidden
 
+_BUILD_EDITION = os.environ.get("HEX_BUILD_EDITION", os.environ.get("HEX_EDITION", "dev")).strip().lower()
+_INCLUDE_DIRECT_GEMINI = _BUILD_EDITION != "commercial"
+
+if _INCLUDE_DIRECT_GEMINI:
+    genai_datas, genai_bins, genai_hidden = collect_all("google.genai")
+    datas += genai_datas
+    binaries += genai_bins
+    hiddenimports += genai_hidden
+    hiddenimports += ["pydantic", "pydantic_core", "anyio", "websockets"]
+
 excludes = [
-    "google",
-    "google.genai",
-    "google.auth",
-    "google.generativeai",
-    "google.api_core",
-    "google.protobuf",
-    "googleapis_common_protos",
+    *(
+        [
+            "google",
+            "google.genai",
+            "google.auth",
+            "google.generativeai",
+            "google.api_core",
+            "google.protobuf",
+            "googleapis_common_protos",
+        ]
+        if not _INCLUDE_DIRECT_GEMINI
+        else ["google.generativeai"]
+    ),
     "hex_helper.devlab",
     "hex_helper.devlab.recorder",
     "hex_helper.devlab.analyzer",

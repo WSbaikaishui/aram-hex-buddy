@@ -38,6 +38,7 @@ from hex_helper.edition import is_commercial_edition
 from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
 from hex_helper.scoring.build_synergy import item_is_owned, normalize_item_id
 from hex_helper.scoring.destiny import DESTINY_AUGMENT_ID, rank_destiny_items
+from hex_helper.scoring.stat_anvil import advise_stat_anvil
 from hex_helper.scoring.matchup_optimizer import (
     ELIXIR_IDS,
     GRIEVOUS_WOUNDS_ITEMS,
@@ -63,7 +64,7 @@ from hex_helper.ui.hextech_widgets import (
     HextechPulseFrame,
     HextechShimmerBar,
 )
-from hex_helper.ui.pinyin_match import matches_augment_query, to_pinyin_initials
+from hex_helper.ui.pinyin_match import format_shop_item_label, matches_augment_query, to_pinyin_initials
 from hex_helper.ui.resizable_overlay import (
     FramelessResizeController,
     HextechCornerGrip,
@@ -439,6 +440,9 @@ class EdgeBuildDrawer(QWidget):
         self._recent_auto_committed_id: str = ""
         self._my_items: tuple[str, ...] = ()
         self._my_gold: float = 0.0
+        self._my_level: int = 0
+        self._my_stats: dict[str, float] = {}
+        self._active_profile: str = ""
         self._threat: MatchupThreatProfile | None = None
         self._dynamic_recs: list[DynamicItemRec] = []
         self._next_plan: NextBuyPlan | None = None
@@ -924,6 +928,18 @@ class EdgeBuildDrawer(QWidget):
         )
         self.next_aug_goal_lbl.hide()
         nb_lay.addWidget(self.next_aug_goal_lbl)
+
+        # Compact Stat Anvil (属性铁砧) 14-stat recommendation strip (shown only when anvil augment / late-game)
+        self.anvil_hint_lbl = QLabel("")
+        self.anvil_hint_lbl.setWordWrap(True)
+        self.anvil_hint_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.anvil_hint_lbl.setStyleSheet(
+            "background-color: rgba(42, 32, 16, 232); "
+            "border: 1px solid rgba(200, 155, 60, 165); border-left: 3px solid #F59E0B; "
+            "border-radius: 2px; padding: 3px 7px; color: #FDE68A; font-size: 10px; font-weight: bold;"
+        )
+        self.anvil_hint_lbl.hide()
+        nb_lay.addWidget(self.anvil_hint_lbl)
 
         # Compact tactical micro-bar: counter Tier-2 boots tag + top enemy threat KDA/spells
         self.tactical_micro_wrap = QWidget()
@@ -4569,6 +4585,10 @@ class EdgeBuildDrawer(QWidget):
         threat: MatchupThreatProfile | None,
         dynamic_recs: list[DynamicItemRec],
         next_plan: NextBuyPlan | None = None,
+        *,
+        my_level: int = 0,
+        my_stats: dict[str, float] | None = None,
+        active_profile: str = "",
     ) -> None:
         prev_selected = list(self._selected_augments)
         self._store_ref = store
@@ -4576,6 +4596,9 @@ class EdgeBuildDrawer(QWidget):
         self._selected_augments = list(selected_augments)
         self._my_items = tuple(my_items)
         self._my_gold = my_gold
+        self._my_level = int(my_level or 0)
+        self._my_stats = dict(my_stats) if isinstance(my_stats, dict) else {}
+        self._active_profile = str(active_profile or "")
         self._threat = threat
         self._dynamic_recs = list(dynamic_recs)
         self._next_plan = next_plan
@@ -4654,6 +4677,7 @@ class EdgeBuildDrawer(QWidget):
             self.radar_card.hide()
             self.opening_brief_card.hide()
             self.next_aug_goal_lbl.hide()
+            self.anvil_hint_lbl.hide()
             self.next_buy_card.hide()
             self.roadmap_card.hide()
             self.archetype_bar_wrap.hide()
@@ -4922,12 +4946,16 @@ class EdgeBuildDrawer(QWidget):
                             det_swap_txt = f"卖【{sell_name}】→换【{target_name}】 · 差 {net_gap}G（退{refund}G，净需{net_cost}G）"
 
             pill_eff_cost, pill_aff, pill_gap = eff_cost, eff_aff, eff_gap
+            target_label = format_shop_item_label(
+                target_name,
+                locale=store.client_locale if store is not None else "zh_cn",
+            )
             if is_full_build and target_norm in ELIXIR_IDS:
-                self.next_item_title_lbl.setText(f"✓ 六神满格 · {target_name}")
+                self.next_item_title_lbl.setText(f"✓ 六神满格 · {target_label}")
             elif is_full_build:
-                self.next_item_title_lbl.setText(f"⇄ 建议换装 · {target_name}")
+                self.next_item_title_lbl.setText(f"⇄ 建议换装 · {target_label}")
             else:
-                self.next_item_title_lbl.setText(f"▶ {target_name}")
+                self.next_item_title_lbl.setText(f"▶ {target_label}")
             self._set_cost_badge(eff_cost, eff_aff, eff_gap)
             self.next_source_lbl.setText("参谋")
             reason_limit = eff_reason_chars if is_full_build_swap else reason_chars
@@ -5024,12 +5052,16 @@ class EdgeBuildDrawer(QWidget):
                 or (swap_rec is not None)
             )
             pill_eff_cost, pill_aff, pill_gap = plan.effective_cost, plan.affordable_now, plan.gold_gap
+            target_label = format_shop_item_label(
+                target_name,
+                locale=store.client_locale if store is not None else "zh_cn",
+            )
             if is_full_build and target_norm in ELIXIR_IDS:
-                self.next_item_title_lbl.setText(f"✓ 六神满格 · {target_name}")
+                self.next_item_title_lbl.setText(f"✓ 六神满格 · {target_label}")
             elif is_full_build:
-                self.next_item_title_lbl.setText(f"⇄ 建议换装 · {target_name}")
+                self.next_item_title_lbl.setText(f"⇄ 建议换装 · {target_label}")
             else:
-                self.next_item_title_lbl.setText(f"▶ {target_name}")
+                self.next_item_title_lbl.setText(f"▶ {target_label}")
             self._set_cost_badge(plan.effective_cost, plan.affordable_now, plan.gold_gap)
             self.next_source_lbl.setText("本地")
             reason_raw = "；".join(plan.target.reasons)
@@ -5112,6 +5144,32 @@ class EdgeBuildDrawer(QWidget):
             self.next_reason_lbl.setText("进局自动给出唯一优先出装")
             self.buy_now_lbl.setText("◇ 进局后显示当前金币立刻买什么件")
             self.backup_item_lbl.setText("")
+
+        # Update Stat Anvil (属性铁砧) recommendation strip when relevant
+        if self._hero_id and store is not None:
+            anvil = advise_stat_anvil(
+                store,
+                self._hero_id,
+                self._selected_augments,
+                self._my_items,
+                threat=self._threat,
+                my_gold=self._my_gold,
+                my_level=self._my_level,
+                my_stats=self._my_stats,
+                active_profile=self._active_profile,
+                is_full_build=is_full_build,
+            )
+            if anvil.should_highlight and anvil.primary:
+                self.anvil_hint_lbl.setText(anvil.compact_banner())
+                self.anvil_hint_lbl.setToolTip(
+                    f"{anvil.highlight_reason}\n首选：{anvil.primary}\n次选：{anvil.secondary}\n"
+                    f"依据：{anvil.reason}" + (f"\n避选：{anvil.avoid}" if anvil.avoid else "")
+                )
+                self.anvil_hint_lbl.show()
+            else:
+                self.anvil_hint_lbl.hide()
+        else:
+            self.anvil_hint_lbl.hide()
 
         # Update Scaled Hero Item Icon + Collapsed Live Pill Gold-Readiness Ring (0ms sync!)
         hero_ico_px = max(24, self.next_icon_lbl.width() - 4)

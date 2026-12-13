@@ -311,7 +311,7 @@ def test_config_evolution_defaults_auto_tier_and_no_xhigh_default(tmp_path: Path
     default_cfg = AppConfig()
     assert default_cfg.coach_tier == "a"
     assert default_cfg.gemini_thinking_level == "medium"
-    assert default_cfg.telemetry_enabled is True
+    assert default_cfg.telemetry_enabled is False
     assert default_cfg.auto_first_prismatic_mode is True
     assert default_cfg.smart_picker_ai_gate is True
 

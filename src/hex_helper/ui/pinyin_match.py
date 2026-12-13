@@ -240,6 +240,24 @@ def to_pinyin_initials(text: str) -> str:
     return "".join(_char_pinyin_initial(ch) for ch in folded)
 
 
+@lru_cache(maxsize=512)
+def shop_item_search_code(item_name: str) -> str:
+    """Return concise pinyin-initial search code for in-game CN shop search (e.g. '莫雷洛秘典' -> 'mllmd')."""
+    raw = (item_name or "").strip()
+    if not raw or not any(_is_cjk(ch) for ch in raw):
+        return ""
+    initials = to_pinyin_initials(raw)
+    return initials if len(initials) >= 2 else ""
+
+
+def format_shop_item_label(item_name: str, *, locale: str = "zh_cn") -> str:
+    """Append shop pinyin search code for zh_cn item titles (e.g. '莫雷洛秘典 · mllmd')."""
+    if (locale or "zh_cn").strip().lower() != "zh_cn":
+        return item_name
+    code = shop_item_search_code(item_name)
+    return f"{item_name} · {code}" if code else item_name
+
+
 def _matches_single_augment_name(name: str, rarity_zh: str, query: str) -> tuple[bool, int]:
     """Score a single augment name against a user query (folding T2S for bilingual matching)."""
     q_raw = (query or "").strip().lower()

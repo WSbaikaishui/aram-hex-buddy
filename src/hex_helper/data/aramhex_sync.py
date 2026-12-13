@@ -17,6 +17,11 @@ from hex_helper.data.provider import DatasetDescriptor
 logger = logging.getLogger(__name__)
 
 ARAMHEX_RAW_BASE = "https://raw.githubusercontent.com/czgreat/aramhex-data/main"
+ARAMHEX_MIRROR_BASES: tuple[str, ...] = (
+    "https://cdn.jsdelivr.net/gh/czgreat/aramhex-data@main",
+    "https://fastly.jsdelivr.net/gh/czgreat/aramhex-data@main",
+    ARAMHEX_RAW_BASE,
+)
 _DEFAULT_HEADERS = {
     "User-Agent": "HexHelper/1.1",
     "Accept-Encoding": "gzip, deflate",
@@ -177,7 +182,7 @@ class AramHexSyncer:
     def __init__(
         self,
         cache_dir: Path,
-        proxy_url: str = "http://127.0.0.1:7900",
+        proxy_url: str = "",
         base_url: str = ARAMHEX_RAW_BASE,
         fetcher: Callable[[str], bytes] | None = None,
     ) -> None:
@@ -186,6 +191,12 @@ class AramHexSyncer:
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
         self.proxy_url = proxy_url
         self.base_url = base_url.rstrip("/")
+        self._mirror_bases: tuple[str, ...] = (
+            ARAMHEX_MIRROR_BASES
+            if (fetcher is None and self.base_url == ARAMHEX_RAW_BASE)
+            else (self.base_url,)
+        )
+        self._active_base_url: str = self._mirror_bases[0]
         self._custom_fetcher = fetcher
         self._pool_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
@@ -224,25 +235,61 @@ class AramHexSyncer:
             except Exception:
                 pass
 
+    def _candidate_urls(self, url_or_rel: str) -> list[tuple[str, str]]:
+        """Build ordered (base, full_url) candidates, preferring the last working CN mirror."""
+        if url_or_rel.startswith(("http://", "https://")):
+            if url_or_rel.startswith(self.base_url + "/") and len(self._mirror_bases) > 1:
+                rel = url_or_rel[len(self.base_url) + 1 :]
+            else:
+                return [(self.base_url, url_or_rel)]
+        else:
+            rel = url_or_rel.lstrip("/")
+        ordered = [self._active_base_url] + [b for b in self._mirror_bases if b != self._active_base_url]
+        return [(b, f"{b}/{rel}") for b in ordered]
+
     def _pooled_fetch(self, url: str) -> bytes:
-        try:
-            return http_get_bytes(url, client=self._get_client())
-        except Exception:
-            if self.proxy_url:
-                return http_get_bytes(url, proxy_url="")
-            raise
+        last_err: Exception | None = None
+        for base, target in self._candidate_urls(url):
+            try:
+                data = http_get_bytes(target, client=self._get_client())
+                self._active_base_url = base
+                return data
+            except Exception as exc:
+                last_err = exc
+                if self.proxy_url:
+                    try:
+                        data = http_get_bytes(target, proxy_url="")
+                        self._active_base_url = base
+                        return data
+                    except Exception as exc2:
+                        last_err = exc2
+        assert last_err is not None
+        raise last_err
 
     def _fetch_json(self, rel_path: str, cache_file: Path | None = None) -> dict:
         url = f"{self.base_url}/{rel_path.lstrip('/')}"
         try:
             if self._custom_fetcher is None and cache_file is not None:
-                try:
-                    raw, from_304 = http_get_cached(url, cache_file, client=self._get_client())
-                except Exception:
-                    if self.proxy_url:
-                        raw, from_304 = http_get_cached(url, cache_file, proxy_url="")
-                    else:
-                        raise
+                last_err: Exception | None = None
+                raw: bytes | None = None
+                from_304 = False
+                for base, target in self._candidate_urls(rel_path):
+                    try:
+                        raw, from_304 = http_get_cached(target, cache_file, client=self._get_client())
+                        self._active_base_url = base
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        if self.proxy_url:
+                            try:
+                                raw, from_304 = http_get_cached(target, cache_file, proxy_url="")
+                                self._active_base_url = base
+                                break
+                            except Exception as exc2:
+                                last_err = exc2
+                if raw is None:
+                    assert last_err is not None
+                    raise last_err
                 parsed = json.loads(raw.decode("utf-8"))
                 if not from_304:
                     atomic_write_bytes(cache_file, raw)

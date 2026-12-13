@@ -473,7 +473,9 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
             str(ROOT / "packaging" / "hex_helper.spec"),
         ]
         print(f"[build] Running PyInstaller for HexHelper ({args.edition} v{args.version})...")
-        subprocess.run(cmd_app, cwd=str(ROOT), check=True)
+        build_env = dict(os.environ)
+        build_env["HEX_BUILD_EDITION"] = str(args.edition)
+        subprocess.run(cmd_app, cwd=str(ROOT), env=build_env, check=True)
 
         audit_info = audit_commercial_bundle(bundle_dir) if args.edition == "commercial" else {}
         print(f"[build] Bundle audit: {audit_info}")

@@ -229,11 +229,11 @@ def mask_api_key(key: str) -> str:
 
 
 def _default_proxy_url() -> str:
-    return "" if is_commercial_edition() else "http://127.0.0.1:7900"
+    return ""
 
 
 def _default_bridge_enabled() -> bool:
-    return not is_commercial_edition()
+    return False
 
 
 def _default_coach_mode() -> str:
@@ -271,11 +271,12 @@ class AppConfig:
     coach_tier: str = field(default_factory=_default_coach_tier)  # "a" | "b" | "auto"
     cloud_api_base: str = field(default_factory=_default_cloud_api_base)
     gemini_api_key: str = ""
+    gemini_base_url: str = ""
     gemini_model: str = "gemini-4-hydrogen"
     gemini_picker_fast_model: str = "gemini-3.8-flash"
     gemini_thinking_level: str = "medium"
     gemini_adaptive_thinking: bool = True
-    telemetry_enabled: bool = True
+    telemetry_enabled: bool = False
     devlab_enabled: bool = False
     devlab_roi_snapshots: bool = False
     devlab_debug_log: bool = False
@@ -317,6 +318,13 @@ class AppConfig:
             return ""
         return (self.gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
 
+    def resolved_gemini_base_url(self) -> str:
+        """Return optional custom Gemini API base URL or GEMINI_BASE_URL env var."""
+        if is_commercial_edition():
+            return ""
+        raw = (self.gemini_base_url or "").strip() or os.environ.get("GEMINI_BASE_URL", "").strip()
+        return raw.rstrip("/")
+
     def resolved_cloud_api_base(self) -> str:
         """Return effective cloud API base URL without trailing slash."""
         val = (self.cloud_api_base or "").strip().rstrip("/")
@@ -355,6 +363,7 @@ class AppConfig:
             "coach_tier",
             "cloud_api_base",
             "gemini_api_key",
+            "gemini_base_url",
             "gemini_model",
             "gemini_picker_fast_model",
             "gemini_thinking_level",
@@ -447,6 +456,7 @@ class AppConfig:
             cfg.bridge_enabled = False
             cfg.coach_mode = "off" if str(cfg.coach_mode) == "off" else "cloud"
             cfg.gemini_api_key = ""
+            cfg.gemini_base_url = ""
             cfg.devlab_enabled = False
             cfg.devlab_roi_snapshots = False
             cfg.devlab_debug_log = False
@@ -454,6 +464,7 @@ class AppConfig:
             if str(cfg.coach_mode) not in COACH_MODES:
                 cfg.coach_mode = "auto"
             cfg.gemini_api_key = str(cfg.gemini_api_key or "").strip()
+            cfg.gemini_base_url = str(cfg.gemini_base_url or "").strip().rstrip("/")
 
         cfg.gemini_model = str(cfg.gemini_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
         cfg.gemini_picker_fast_model = str(cfg.gemini_picker_fast_model or "").strip()

@@ -3212,6 +3212,7 @@ class HexHelperController:
                 thinking_level=cfg.gemini_thinking_level,
                 adaptive_thinking=cfg.gemini_adaptive_thinking,
                 proxy_url=cfg.proxy_url,
+                base_url=cfg.resolved_gemini_base_url(),
             )
             self.ui_invoker.invoke.emit(lambda: self.lookup_window.set_test_connection_result(ok, msg))
 
@@ -10852,6 +10853,13 @@ class HexHelperController:
             threat=threat,
             dynamic_recs=dyn_recs,
             next_plan=next_plan,
+            my_level=int(self._last_live.my_player.level)
+            if (self._last_live is not None and self._last_live.my_player is not None)
+            else 0,
+            my_stats=dict(self._last_live.my_stats)
+            if (self._last_live is not None and self._last_live.my_stats)
+            else None,
+            active_profile=active_prof,
         )
         combo_plan = self._refresh_combo_plan_view()
         if devlab_on and self._action_tracker is not None and hid and dyn_recs:
@@ -11737,6 +11745,7 @@ class HexHelperController:
                     thinking_level=self.cfg.gemini_thinking_level,
                     adaptive_thinking=self.cfg.gemini_adaptive_thinking,
                     proxy_url=self.cfg.proxy_url,
+                    base_url=self.cfg.resolved_gemini_base_url(),
                     fast_picker_model=fast_picker_model,
                     use_fast_picker_payload=(True if is_picker_fast else None),
                     fast_death=True,
