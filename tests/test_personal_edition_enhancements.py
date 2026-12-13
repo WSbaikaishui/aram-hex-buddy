@@ -184,6 +184,46 @@ def test_stat_anvil_ranks_all_14_stats_and_respects_mechanics() -> None:
     )
     assert advice_early.should_highlight is False
 
+    # 4. Upgrade: Infinity Edge (1336) exempts crit >= 90% from avoid because excess crit converts to damage
+    advice_uie = advise_stat_anvil(
+        None,
+        "51",
+        selected_augments=["1336", "1404"],
+        my_items=("3031", "3094", "3036", "3032"),
+        threat=_make_threat(),
+        active_profile="AD",
+        my_stats={"critChance": 100.0, "attackRange": 650.0},
+    )
+    assert "暴击几率" not in advice_uie.avoid
+    crit_entry = next(r for r in advice_uie.ranked if r.stat == "暴击几率")
+    assert crit_entry.tier != "avoid"
+    assert any("升级无尽" in rsn for rsn in crit_entry.reasons)
+
+    # 5. Yasuo (157) / Yone (777) & Senna (235) also exempt crit >= 90% from hard avoid
+    advice_yasuo = advise_stat_anvil(
+        None,
+        "157",
+        selected_augments=["1404"],
+        my_items=("3031", "3046"),
+        threat=_make_threat(),
+        active_profile="AD",
+        my_stats={"critChance": 100.0, "attackRange": 175.0},
+    )
+    assert "暴击几率" not in advice_yasuo.avoid
+    yasuo_crit = next(r for r in advice_yasuo.ranked if r.stat == "暴击几率")
+    assert any("溢转额外攻击力" in rsn for rsn in yasuo_crit.reasons)
+
+    advice_senna = advise_stat_anvil(
+        None,
+        "235",
+        selected_augments=["1404"],
+        my_items=("3031", "3094"),
+        threat=_make_threat(),
+        active_profile="AD",
+        my_stats={"critChance": 100.0, "attackRange": 650.0},
+    )
+    assert "暴击几率" not in advice_senna.avoid
+
 
 def test_openai_url_normalization_and_json_extraction() -> None:
     from hex_helper.coach.external_providers import (

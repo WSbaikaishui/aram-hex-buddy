@@ -13,6 +13,12 @@ from typing import Any, Mapping, Sequence
 
 from hex_helper.data.augment_combos import get_augment_combo_db
 from hex_helper.data.store import DataStore
+from hex_helper.scoring.build_synergy import (
+    DOUBLE_CRIT_HERO_IDS,
+    EXEMPT_HYBRID_CRIT_AUGMENT_IDS,
+    SENNA_HERO_ID,
+    UPGRADE_IE_AUGMENT_ID,
+)
 from hex_helper.scoring.matchup_optimizer import (
     MatchupThreatProfile,
     analyze_inventory_slots,
@@ -182,6 +188,7 @@ def advise_stat_anvil(
 
     # 2. Picked augment mechanism synergies
     combo_db = get_augment_combo_db()
+    picked_ids: set[str] = set()
     picked_axes: set[str] = set()
     picked_names: list[str] = []
     has_anvil_augment = False
@@ -189,6 +196,7 @@ def advise_stat_anvil(
         aid = str(raw_aid or "").strip()
         if not aid:
             continue
+        picked_ids.add(aid)
         picked_axes.update(combo_db.get_axes(aid))
         name = ""
         if store is not None:
@@ -201,8 +209,19 @@ def advise_stat_anvil(
             has_anvil_augment = True
 
     joined_names = " ".join(picked_names)
-    if "CRIT_SPELL" in picked_axes or any(k in joined_names for k in ("珠光护手", "珠光手镯", "易损")):
+    has_upgrade_ie = (
+        UPGRADE_IE_AUGMENT_ID in picked_ids
+        or "升级：无尽之刃" in joined_names
+        or "升级无尽" in joined_names
+    )
+    if (
+        "CRIT_SPELL" in picked_axes
+        or bool(picked_ids & EXEMPT_HYBRID_CRIT_AUGMENT_IDS)
+        or any(k in joined_names for k in ("珠光护手", "珠光手镯", "易损", "会心防御", "会心治疗", "灵魂虹吸", "暴击律动"))
+    ):
         boost("暴击几率", 120, "已拿技能/特效暴击机制")
+    if has_upgrade_ie:
+        boost("暴击几率", 35, "升级无尽高额放大暴击收益")
     if "TANK_HP" in picked_axes or any(k in joined_names for k in ("歌利亚巨人", "钢化你心", "坦克引擎")):
         boost("最大生命值", 65, "已拿生命成长机制")
     if "AUTO_ONHIT" in picked_axes:
@@ -221,6 +240,9 @@ def advise_stat_anvil(
         boost("攻击速度", 25, "攻击触发物法皆修成长")
 
     # 3. Overflow & squishy-ranged avoid rules
+    hid = str(hero_id or "").strip()
+    is_double_crit_hero = hid in DOUBLE_CRIT_HERO_IDS
+    is_senna = hid == SENNA_HERO_ID
     stats_map = my_stats or {}
     crit = _normalize_crit_chance(stats_map.get("critChance"))
     attack_range = float(stats_map.get("attackRange") or 0.0)
@@ -231,8 +253,21 @@ def advise_stat_anvil(
     for row in rows:
         st = row["stat"]
         if st == "暴击几率" and crit is not None and crit >= 0.90:
-            row["avoid"] = True
-            row["reasons"] = ["暴击近满防溢出"]
+            if has_upgrade_ie:
+                row["score"] = max(45.0, row["score"] * 0.80)
+                if "升级无尽满暴可溢转伤害" not in row["reasons"]:
+                    row["reasons"].append("升级无尽满暴可溢转伤害")
+            elif is_double_crit_hero:
+                row["score"] = max(40.0, row["score"] * 0.65)
+                if "满暴溢转额外攻击力" not in row["reasons"]:
+                    row["reasons"].append("满暴溢转额外攻击力")
+            elif is_senna:
+                row["score"] = max(30.0, row["score"] * 0.50)
+                if "满暴溢转生命偷取" not in row["reasons"]:
+                    row["reasons"].append("满暴溢转生命偷取")
+            else:
+                row["avoid"] = True
+                row["reasons"] = ["暴击近满防溢出"]
         elif is_ranged_carry and st in ("护甲", "魔法抗性"):
             row["avoid"] = True
             row["reasons"] = ["脆皮输出单抗收益有限"]
