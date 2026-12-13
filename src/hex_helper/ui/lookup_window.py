@@ -435,7 +435,7 @@ class LookupWindow(QWidget):
         self._prism_patch: str = "latest"
         self._high_band_patch: str = "16.22"
         self._special_category_filter: str = "全部"
-        self._gemini_form_collapsed: bool = False if self._commercial else bool(cfg.resolved_gemini_api_key())
+        self._gemini_form_collapsed: bool = False if self._commercial else bool(cfg.active_direct_coach_provider())
         self._coach_history: list[dict[str, str]] = []
         self._cutoff_code: str = ""
         self._cutoff_policy: str = "ai_only"
@@ -448,10 +448,19 @@ class LookupWindow(QWidget):
 
         # Dev-only references (kept None in commercial mode so zero API/proxy widgets exist)
         self.gemini_config_card = None
+        self.gemini_fields_widget = None
+        self.openai_fields_widget = None
+        self.agy_fields_widget = None
         self.gemini_key_edit = None
         self.gemini_base_url_edit = None
         self.gemini_model_combo = None
         self.gemini_thinking_combo = None
+        self.openai_base_url_edit = None
+        self.openai_key_edit = None
+        self.toggle_openai_key_btn = None
+        self.openai_model_combo = None
+        self.agy_cli_path_edit = None
+        self.agy_model_edit = None
         self.coach_mode_combo = None
         self.test_gemini_btn = None
         self.gemini_adaptive_chk = None
@@ -1253,7 +1262,7 @@ class LookupWindow(QWidget):
         gl.setContentsMargins(16, 12, 16, 12)
         gl.setSpacing(9)
 
-        g_hdr = QLabel("◈ Gemini API 直连参谋配置（脱离 Antigravity 独立运行，仍兼容 18421 桥接）")
+        g_hdr = QLabel("◈ AI 参谋后端配置（支持 Gemini 直连 / Antigravity CLI / OpenAI 兼容接口）")
         g_hdr.setFont(display_font(10, bold=True, letter_spacing=0.8))
         g_hdr.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
         gl.addWidget(g_hdr)
@@ -1265,25 +1274,16 @@ class LookupWindow(QWidget):
         m_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
         self.coach_mode_combo = QComboBox()
         for code, label in (
-            ("auto", "自动（有 Key 直连 Gemini，否则外部桥接）"),
-            ("gemini", "仅 Gemini API 直连（完全独立）"),
-            ("antigravity", "仅外部 Antigravity 桥接 (18421)"),
+            ("auto", "自动（优先 Gemini → OpenAI 兼容 → 外部桥接）"),
+            ("gemini", "Gemini API 直连（官方 Key / 中转）"),
+            ("agy_cli", "Antigravity CLI（本机 agy 登录态）"),
+            ("openai", "OpenAI 兼容接口（DeepSeek / OpenRouter / 中转 / Ollama）"),
+            ("antigravity", "仅外部本地桥接 (18421)"),
             ("off", "关闭 AI（仅本地 5ms 大数据引擎）"),
         ):
             self.coach_mode_combo.addItem(label, code)
         idx_mode = self.coach_mode_combo.findData(self._cfg.coach_mode)
         self.coach_mode_combo.setCurrentIndex(idx_mode if idx_mode >= 0 else 0)
-
-        mod_lbl = QLabel("模型：")
-        mod_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
-        self.gemini_model_combo = QComboBox()
-        self.gemini_model_combo.setEditable(True)
-        for m in GEMINI_MODELS:
-            self.gemini_model_combo.addItem(m)
-        if self._cfg.gemini_model not in GEMINI_MODELS:
-            self.gemini_model_combo.addItem(self._cfg.gemini_model)
-        self.gemini_model_combo.setCurrentText(self._cfg.gemini_model)
-        self.gemini_model_combo.setMinimumWidth(185)
 
         th_lbl = QLabel("思考深度：")
         th_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
@@ -1300,38 +1300,56 @@ class LookupWindow(QWidget):
         idx_th = self.gemini_thinking_combo.findData(self._cfg.gemini_thinking_level)
         self.gemini_thinking_combo.setCurrentIndex(idx_th if idx_th >= 0 else 0)
 
-        row1.addWidget(m_lbl)
-        row1.addWidget(self.coach_mode_combo, 1)
-        row1.addWidget(mod_lbl)
-        row1.addWidget(self.gemini_model_combo)
-        row1.addWidget(th_lbl)
-        row1.addWidget(self.gemini_thinking_combo)
-        gl.addLayout(row1)
-
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        k_lbl = QLabel("Gemini API Key：")
-        k_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
-        self.gemini_key_edit = QLineEdit(self._cfg.gemini_api_key)
-        self.gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.gemini_key_edit.setPlaceholderText("粘贴 AIza... Key（留空时自动尝试读取环境变量 GEMINI_API_KEY）")
-
-        self.toggle_key_btn = HextechActionButton("显示", variant="gold", height=30)
-        self.toggle_key_btn.setFixedWidth(56)
-        self.toggle_key_btn.clicked.connect(self._toggle_api_key_visibility)
-
         save_gemini_btn = HextechActionButton("保存配置", variant="gold", height=30)
         save_gemini_btn.clicked.connect(self._save_clicked)
 
-        self.test_gemini_btn = HextechActionButton("测试 API 连通性", variant="cyan", pointed_right=True, height=30)
+        self.test_gemini_btn = HextechActionButton("测试连通性", variant="cyan", pointed_right=True, height=30)
         self.test_gemini_btn.clicked.connect(self._test_gemini_clicked)
 
-        row2.addWidget(k_lbl)
-        row2.addWidget(self.gemini_key_edit, 1)
-        row2.addWidget(self.toggle_key_btn)
-        row2.addWidget(save_gemini_btn)
-        row2.addWidget(self.test_gemini_btn)
-        gl.addLayout(row2)
+        row1.addWidget(m_lbl)
+        row1.addWidget(self.coach_mode_combo, 1)
+        row1.addWidget(th_lbl)
+        row1.addWidget(self.gemini_thinking_combo)
+        row1.addWidget(save_gemini_btn)
+        row1.addWidget(self.test_gemini_btn)
+        gl.addLayout(row1)
+
+        # Provider panel 1: Gemini API direct / relay
+        self.gemini_fields_widget = QWidget()
+        self.gemini_fields_widget.setStyleSheet("background: transparent; border: none;")
+        g_lay = QVBoxLayout(self.gemini_fields_widget)
+        g_lay.setContentsMargins(0, 2, 0, 0)
+        g_lay.setSpacing(6)
+
+        row_g1 = QHBoxLayout()
+        row_g1.setSpacing(8)
+        mod_lbl = QLabel("Gemini 模型：")
+        mod_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        self.gemini_model_combo = QComboBox()
+        self.gemini_model_combo.setEditable(True)
+        for m in GEMINI_MODELS:
+            self.gemini_model_combo.addItem(m)
+        if self._cfg.gemini_model not in GEMINI_MODELS:
+            self.gemini_model_combo.addItem(self._cfg.gemini_model)
+        self.gemini_model_combo.setCurrentText(self._cfg.gemini_model)
+        self.gemini_model_combo.setMinimumWidth(175)
+
+        k_lbl = QLabel("API Key：")
+        k_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        self.gemini_key_edit = QLineEdit(self._cfg.gemini_api_key)
+        self.gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.gemini_key_edit.setPlaceholderText("粘贴 AIza... Key（留空自动读取环境变量 GEMINI_API_KEY）")
+
+        self.toggle_key_btn = HextechActionButton("显示", variant="gold", height=28)
+        self.toggle_key_btn.setFixedWidth(54)
+        self.toggle_key_btn.clicked.connect(self._toggle_api_key_visibility)
+
+        row_g1.addWidget(mod_lbl)
+        row_g1.addWidget(self.gemini_model_combo)
+        row_g1.addWidget(k_lbl)
+        row_g1.addWidget(self.gemini_key_edit, 1)
+        row_g1.addWidget(self.toggle_key_btn)
+        g_lay.addLayout(row_g1)
 
         row_base = QHBoxLayout()
         row_base.setSpacing(8)
@@ -1341,10 +1359,93 @@ class LookupWindow(QWidget):
         self.gemini_base_url_edit.setPlaceholderText("留空走 Google 官方直连；填中转/反代地址如 https://your-relay.example.com（也可设 GEMINI_BASE_URL）")
         row_base.addWidget(b_lbl)
         row_base.addWidget(self.gemini_base_url_edit, 1)
-        gl.addLayout(row_base)
+        g_lay.addLayout(row_base)
+        gl.addWidget(self.gemini_fields_widget)
+
+        # Provider panel 2: Antigravity CLI (official headless mode)
+        self.agy_fields_widget = QWidget()
+        self.agy_fields_widget.setStyleSheet("background: transparent; border: none;")
+        agy_lay = QVBoxLayout(self.agy_fields_widget)
+        agy_lay.setContentsMargins(0, 2, 0, 0)
+        agy_lay.setSpacing(6)
+
+        row_agy = QHBoxLayout()
+        row_agy.setSpacing(8)
+        agy_path_lbl = QLabel("agy 路径（可选）：")
+        agy_path_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        self.agy_cli_path_edit = QLineEdit(getattr(self._cfg, "agy_cli_path", ""))
+        self.agy_cli_path_edit.setPlaceholderText("留空自动查找系统 PATH 中的 agy；需先在终端运行 agy 登录")
+
+        agy_mod_lbl = QLabel("模型覆盖（可选）：")
+        agy_mod_lbl.setStyleSheet("border: none; background: transparent; color: #C8AA6E;")
+        self.agy_model_edit = QLineEdit(getattr(self._cfg, "agy_model", ""))
+        self.agy_model_edit.setPlaceholderText("留空用默认模型，如 gemini-3-flash")
+        self.agy_model_edit.setMinimumWidth(180)
+
+        row_agy.addWidget(agy_path_lbl)
+        row_agy.addWidget(self.agy_cli_path_edit, 1)
+        row_agy.addWidget(agy_mod_lbl)
+        row_agy.addWidget(self.agy_model_edit)
+        agy_lay.addLayout(row_agy)
+        gl.addWidget(self.agy_fields_widget)
+
+        # Provider panel 3: OpenAI-compatible (/v1/chat/completions)
+        from hex_helper.coach.external_providers import OPENAI_PRESET_MODELS
+
+        self.openai_fields_widget = QWidget()
+        self.openai_fields_widget.setStyleSheet("background: transparent; border: none;")
+        oa_lay = QVBoxLayout(self.openai_fields_widget)
+        oa_lay.setContentsMargins(0, 2, 0, 0)
+        oa_lay.setSpacing(6)
+
+        row_oa1 = QHBoxLayout()
+        row_oa1.setSpacing(8)
+        oa_url_lbl = QLabel("OpenAI Base URL：")
+        oa_url_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        self.openai_base_url_edit = QLineEdit(getattr(self._cfg, "openai_base_url", ""))
+        self.openai_base_url_edit.setPlaceholderText("如 https://api.deepseek.com/v1、https://openrouter.ai/api/v1 或 http://127.0.0.1:11434/v1")
+
+        oa_mod_lbl = QLabel("模型：")
+        oa_mod_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        self.openai_model_combo = QComboBox()
+        self.openai_model_combo.setEditable(True)
+        for om in OPENAI_PRESET_MODELS:
+            self.openai_model_combo.addItem(om)
+        cur_om = self._cfg.resolved_openai_model()
+        if cur_om not in OPENAI_PRESET_MODELS:
+            self.openai_model_combo.addItem(cur_om)
+        self.openai_model_combo.setCurrentText(cur_om)
+        self.openai_model_combo.setMinimumWidth(175)
+
+        row_oa1.addWidget(oa_url_lbl)
+        row_oa1.addWidget(self.openai_base_url_edit, 1)
+        row_oa1.addWidget(oa_mod_lbl)
+        row_oa1.addWidget(self.openai_model_combo)
+        oa_lay.addLayout(row_oa1)
+
+        row_oa2 = QHBoxLayout()
+        row_oa2.setSpacing(8)
+        oa_key_lbl = QLabel("OpenAI API Key：")
+        oa_key_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        self.openai_key_edit = QLineEdit(getattr(self._cfg, "openai_api_key", ""))
+        self.openai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.openai_key_edit.setPlaceholderText("粘贴 sk-... Key（本地 Ollama 可留空；也支持环境变量 OPENAI_API_KEY）")
+
+        self.toggle_openai_key_btn = HextechActionButton("显示", variant="gold", height=28)
+        self.toggle_openai_key_btn.setFixedWidth(54)
+        self.toggle_openai_key_btn.clicked.connect(self._toggle_openai_key_visibility)
+
+        row_oa2.addWidget(oa_key_lbl)
+        row_oa2.addWidget(self.openai_key_edit, 1)
+        row_oa2.addWidget(self.toggle_openai_key_btn)
+        oa_lay.addLayout(row_oa2)
+        gl.addWidget(self.openai_fields_widget)
+
+        self.coach_mode_combo.currentIndexChanged.connect(self._sync_coach_provider_fields_visibility)
+        self._sync_coach_provider_fields_visibility()
 
         self.gemini_adaptive_chk = QCheckBox(
-            "分场景自适应思考提速（三选一 low 极速 · 阵亡/选牌 medium 均衡 · 按 F6 用上方设定档位，并复用长连接）"
+            "分场景自适应思考提速（三选一 low 极速 · 阵亡/选牌 medium 均衡 · 按 F6 用上方设定档位）"
         )
         self.gemini_adaptive_chk.setChecked(self._cfg.gemini_adaptive_thinking)
         gl.addWidget(self.gemini_adaptive_chk)
@@ -2752,9 +2853,33 @@ class LookupWindow(QWidget):
         if self._on_switch_dataset:
             self._on_switch_dataset(patch, mode, band)
 
+    def _sync_coach_provider_fields_visibility(self) -> None:
+        if self.coach_mode_combo is None:
+            return
+        mode = str(self.coach_mode_combo.currentData() or "auto").strip().lower()
+        show_gemini = mode in ("auto", "gemini")
+        show_agy = mode == "agy_cli"
+        show_openai = mode == "openai" or (mode == "auto" and self._cfg.is_openai_configured() and not self._cfg.resolved_gemini_api_key())
+        if self.gemini_fields_widget is not None:
+            self.gemini_fields_widget.setVisible(show_gemini)
+        if self.agy_fields_widget is not None:
+            self.agy_fields_widget.setVisible(show_agy)
+        if self.openai_fields_widget is not None:
+            self.openai_fields_widget.setVisible(show_openai)
+
     def _format_initial_key_hint(self) -> str:
-        eff_key = self._cfg.resolved_gemini_api_key()
+        provider = self._cfg.active_direct_coach_provider()
         proxy_s = self._cfg.proxy_url or "直连（无代理）"
+        if provider == "openai":
+            o_key = self._cfg.resolved_openai_api_key()
+            key_s = mask_api_key(o_key) if o_key else "本地免Key"
+            url_s = self._cfg.resolved_openai_base_url() or "https://api.openai.com/v1"
+            return f"✓ OpenAI 兼容已就绪（{key_s}） · 模型：{self._cfg.resolved_openai_model()} · 地址：{url_s}"
+        if provider == "agy_cli":
+            exe = self._cfg.resolved_agy_cli_path()
+            m_s = self._cfg.resolved_agy_model() or "默认模型"
+            return f"✓ Antigravity CLI 已就绪（{exe}） · 模型：{m_s}"
+        eff_key = self._cfg.resolved_gemini_api_key()
         if eff_key:
             src = "本地配置" if self._cfg.gemini_api_key.strip() else "环境变量 GEMINI_API_KEY"
             th_s = (
@@ -2762,8 +2887,12 @@ class LookupWindow(QWidget):
                 if self._cfg.gemini_adaptive_thinking
                 else self._cfg.gemini_thinking_level
             )
-            return f"✓ 已加载 Key（{mask_api_key(eff_key)} · {src}） · 模型：{self._cfg.gemini_model} · 思考：{th_s} · 代理：{proxy_s}"
-        return f"◇ 尚未配置 Gemini API Key（代理：{proxy_s}），当前将使用本地 5ms 大数据引擎或 18421 外部桥接"
+            return f"✓ 已加载 Gemini Key（{mask_api_key(eff_key)} · {src}） · 模型：{self._cfg.gemini_model} · 思考：{th_s} · 代理：{proxy_s}"
+        if self._cfg.coach_mode == "agy_cli":
+            return "◇ 未检测到 agy 可执行文件：请先安装并运行 agy 完成登录，或手动填写 agy.exe 路径"
+        if self._cfg.coach_mode == "openai":
+            return "◇ 尚未配置 OpenAI 兼容 Key 或本地地址（如 DeepSeek / OpenRouter / Ollama）"
+        return f"◇ 尚未配置 AI 参谋（支持 Gemini / Antigravity CLI / OpenAI 兼容 · 代理：{proxy_s}），当前纯本地 5ms 大数据引擎已生效"
 
     def _toggle_api_key_visibility(self) -> None:
         if self.gemini_key_edit.echoMode() == QLineEdit.EchoMode.Password:
@@ -2772,6 +2901,16 @@ class LookupWindow(QWidget):
         else:
             self.gemini_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
             self.toggle_key_btn.setText("显示")
+
+    def _toggle_openai_key_visibility(self) -> None:
+        if self.openai_key_edit is None or self.toggle_openai_key_btn is None:
+            return
+        if self.openai_key_edit.echoMode() == QLineEdit.EchoMode.Password:
+            self.openai_key_edit.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.toggle_openai_key_btn.setText("隐藏")
+        else:
+            self.openai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.toggle_openai_key_btn.setText("显示")
 
     def _collect_cfg_from_ui(self) -> AppConfig:
         self._cfg.lockfile_path = self.lockfile_edit.text().strip()
@@ -2808,6 +2947,16 @@ class LookupWindow(QWidget):
             self._cfg.gemini_thinking_level = str(self.gemini_thinking_combo.currentData() or "medium")
         if self.gemini_adaptive_chk is not None:
             self._cfg.gemini_adaptive_thinking = self.gemini_adaptive_chk.isChecked()
+        if self.openai_base_url_edit is not None:
+            self._cfg.openai_base_url = self.openai_base_url_edit.text().strip().rstrip("/")
+        if self.openai_key_edit is not None:
+            self._cfg.openai_api_key = self.openai_key_edit.text().strip()
+        if self.openai_model_combo is not None:
+            self._cfg.openai_model = self.openai_model_combo.currentText().strip() or "deepseek-chat"
+        if self.agy_cli_path_edit is not None:
+            self._cfg.agy_cli_path = self.agy_cli_path_edit.text().strip()
+        if self.agy_model_edit is not None:
+            self._cfg.agy_model = self.agy_model_edit.text().strip()
         return self._cfg
 
     def _test_gemini_clicked(self) -> None:
@@ -2818,8 +2967,22 @@ class LookupWindow(QWidget):
         if self._on_save_settings:
             self._on_save_settings(cfg)
         self.test_gemini_btn.setEnabled(False)
-        test_lbl = "自适应快速自检 low" if cfg.gemini_adaptive_thinking else cfg.gemini_thinking_level
-        self.gemini_conn_status_lbl.setText(f"⏳ 正在通过 {cfg.proxy_url or '直连'} 验证 {cfg.gemini_model} ({test_lbl}) 并预热长连接...")
+        provider = cfg.selected_test_coach_provider()
+        if provider == "openai":
+            target_url = cfg.resolved_openai_base_url() or "https://api.openai.com/v1"
+            self.gemini_conn_status_lbl.setText(
+                f"⏳ 正在验证 OpenAI 兼容接口 {cfg.resolved_openai_model()} ({target_url})..."
+            )
+        elif provider == "agy_cli":
+            m_desc = cfg.resolved_agy_model() or "默认模型"
+            self.gemini_conn_status_lbl.setText(
+                f"⏳ 正在调用本机 Antigravity CLI (agy · {m_desc}) 验证登录态与无头输出..."
+            )
+        else:
+            test_lbl = "自适应快速自检 low" if cfg.gemini_adaptive_thinking else cfg.gemini_thinking_level
+            self.gemini_conn_status_lbl.setText(
+                f"⏳ 正在通过 {cfg.proxy_url or '直连'} 验证 {cfg.gemini_model} ({test_lbl}) 并预热长连接..."
+            )
         self.gemini_conn_status_lbl.setStyleSheet("border: none; background: transparent; color: #FBBF24; font-size: 11px;")
         if self._on_test_gemini:
             self._on_test_gemini(cfg)
@@ -3445,7 +3608,7 @@ class LookupWindow(QWidget):
                 self._on_settings_changed(changed)
         if not self._commercial and self.gemini_conn_status_lbl is not None:
             self.gemini_conn_status_lbl.setText(self._format_initial_key_hint())
-            color = "#09C269" if cfg.resolved_gemini_api_key() else "#0AC8B9"
+            color = "#09C269" if cfg.active_direct_coach_provider() else "#0AC8B9"
             self.gemini_conn_status_lbl.setStyleSheet(f"border: none; background: transparent; color: {color}; font-size: 11px;")
 
     def closeEvent(self, event) -> None:  # noqa: N802

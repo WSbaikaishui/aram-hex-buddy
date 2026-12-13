@@ -51,7 +51,7 @@ class HotkeyConfig:
     open_recap: str = ""
 
 
-COACH_MODES = ("auto", "gemini", "antigravity", "cloud", "off")
+COACH_MODES = ("auto", "gemini", "agy_cli", "openai", "antigravity", "cloud", "off")
 COACH_TIERS = ("a", "b", "auto")
 DATA_BAND_MODES = ("all", "blended", "high")
 RECAP_TEMPLATES = (
@@ -267,7 +267,7 @@ class AppConfig:
     bridge_enabled: bool = field(default_factory=_default_bridge_enabled)
     bridge_port: int = 18421
     auto_trigger_coach: bool = True
-    coach_mode: str = field(default_factory=_default_coach_mode)  # "auto" | "gemini" | "antigravity" | "cloud" | "off"
+    coach_mode: str = field(default_factory=_default_coach_mode)  # "auto" | "gemini" | "agy_cli" | "openai" | "antigravity" | "cloud" | "off"
     coach_tier: str = field(default_factory=_default_coach_tier)  # "a" | "b" | "auto"
     cloud_api_base: str = field(default_factory=_default_cloud_api_base)
     gemini_api_key: str = ""
@@ -276,6 +276,11 @@ class AppConfig:
     gemini_picker_fast_model: str = "gemini-3.8-flash"
     gemini_thinking_level: str = "medium"
     gemini_adaptive_thinking: bool = True
+    openai_api_key: str = ""
+    openai_base_url: str = ""
+    openai_model: str = "deepseek-chat"
+    agy_cli_path: str = ""
+    agy_model: str = ""
     telemetry_enabled: bool = False
     devlab_enabled: bool = False
     devlab_roi_snapshots: bool = False
@@ -325,6 +330,74 @@ class AppConfig:
         raw = (self.gemini_base_url or "").strip() or os.environ.get("GEMINI_BASE_URL", "").strip()
         return raw.rstrip("/")
 
+    def resolved_openai_api_key(self) -> str:
+        """Return configured OpenAI-compatible API key or OPENAI_API_KEY env var."""
+        if is_commercial_edition():
+            return ""
+        return (self.openai_api_key or "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+
+    def resolved_openai_base_url(self) -> str:
+        """Return configured OpenAI-compatible base URL or OPENAI_BASE_URL env var."""
+        if is_commercial_edition():
+            return ""
+        raw = (self.openai_base_url or "").strip() or os.environ.get("OPENAI_BASE_URL", "").strip()
+        return raw.rstrip("/")
+
+    def resolved_openai_model(self) -> str:
+        """Return configured OpenAI-compatible model name."""
+        return (self.openai_model or "").strip() or "deepseek-chat"
+
+    def resolved_agy_cli_path(self) -> str:
+        """Locate the official Antigravity CLI (agy) binary if installed."""
+        if is_commercial_edition():
+            return ""
+        from hex_helper.coach.external_providers import resolve_agy_cli_executable
+
+        return resolve_agy_cli_executable(self.agy_cli_path)
+
+    def resolved_agy_model(self) -> str:
+        """Return optional model override passed to `agy --model`."""
+        if is_commercial_edition():
+            return ""
+        return (self.agy_model or "").strip()
+
+    def is_openai_configured(self) -> bool:
+        """Return True iff OpenAI-compatible mode has a key or points to a keyless local endpoint (e.g. Ollama)."""
+        if is_commercial_edition():
+            return False
+        if self.resolved_openai_api_key():
+            return True
+        from hex_helper.coach.external_providers import is_local_openai_base_url
+
+        return is_local_openai_base_url(self.resolved_openai_base_url())
+
+    def active_direct_coach_provider(self) -> str:
+        """Resolve active direct coach backend: 'gemini' | 'openai' | 'agy_cli' | ''."""
+        if is_commercial_edition():
+            return ""
+        mode = str(self.coach_mode or "auto").strip().lower()
+        if mode in ("off", "antigravity", "cloud"):
+            return ""
+        if mode == "gemini":
+            return "gemini" if self.resolved_gemini_api_key() else ""
+        if mode == "openai":
+            return "openai" if self.is_openai_configured() else ""
+        if mode == "agy_cli":
+            return "agy_cli" if self.resolved_agy_cli_path() else ""
+        # mode == "auto": prefer Gemini API, then OpenAI-compatible API; require explicit agy_cli mode to spawn CLI
+        if self.resolved_gemini_api_key():
+            return "gemini"
+        if self.is_openai_configured():
+            return "openai"
+        return ""
+
+    def selected_test_coach_provider(self) -> str:
+        """Resolve which provider the Settings 'Test Connection' action should test."""
+        mode = str(self.coach_mode or "auto").strip().lower()
+        if mode in ("gemini", "openai", "agy_cli"):
+            return mode
+        return self.active_direct_coach_provider() or "gemini"
+
     def resolved_cloud_api_base(self) -> str:
         """Return effective cloud API base URL without trailing slash."""
         val = (self.cloud_api_base or "").strip().rstrip("/")
@@ -368,6 +441,11 @@ class AppConfig:
             "gemini_picker_fast_model",
             "gemini_thinking_level",
             "gemini_adaptive_thinking",
+            "openai_api_key",
+            "openai_base_url",
+            "openai_model",
+            "agy_cli_path",
+            "agy_model",
             "telemetry_enabled",
             "devlab_enabled",
             "devlab_roi_snapshots",
@@ -457,6 +535,10 @@ class AppConfig:
             cfg.coach_mode = "off" if str(cfg.coach_mode) == "off" else "cloud"
             cfg.gemini_api_key = ""
             cfg.gemini_base_url = ""
+            cfg.openai_api_key = ""
+            cfg.openai_base_url = ""
+            cfg.agy_cli_path = ""
+            cfg.agy_model = ""
             cfg.devlab_enabled = False
             cfg.devlab_roi_snapshots = False
             cfg.devlab_debug_log = False
@@ -465,6 +547,11 @@ class AppConfig:
                 cfg.coach_mode = "auto"
             cfg.gemini_api_key = str(cfg.gemini_api_key or "").strip()
             cfg.gemini_base_url = str(cfg.gemini_base_url or "").strip().rstrip("/")
+            cfg.openai_api_key = str(cfg.openai_api_key or "").strip()
+            cfg.openai_base_url = str(cfg.openai_base_url or "").strip().rstrip("/")
+            cfg.openai_model = str(cfg.openai_model or "deepseek-chat").strip() or "deepseek-chat"
+            cfg.agy_cli_path = str(cfg.agy_cli_path or "").strip()
+            cfg.agy_model = str(cfg.agy_model or "").strip()
 
         cfg.gemini_model = str(cfg.gemini_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
         cfg.gemini_picker_fast_model = str(cfg.gemini_picker_fast_model or "").strip()

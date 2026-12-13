@@ -3205,6 +3205,8 @@ class HexHelperController:
     def _on_test_gemini_connection(self, cfg: AppConfig) -> None:
         if self._commercial or self._gemini_client is None:
             return
+        provider = cfg.selected_test_coach_provider()
+
         def worker() -> None:
             ok, msg, _ms = self._gemini_client.test_connection(
                 api_key=cfg.resolved_gemini_api_key(),
@@ -3213,6 +3215,12 @@ class HexHelperController:
                 adaptive_thinking=cfg.gemini_adaptive_thinking,
                 proxy_url=cfg.proxy_url,
                 base_url=cfg.resolved_gemini_base_url(),
+                provider=provider,
+                openai_api_key=cfg.resolved_openai_api_key(),
+                openai_base_url=cfg.resolved_openai_base_url(),
+                openai_model=cfg.resolved_openai_model(),
+                agy_cli_path=cfg.agy_cli_path,
+                agy_model=cfg.resolved_agy_model(),
             )
             self.ui_invoker.invoke.emit(lambda: self.lookup_window.set_test_connection_result(ok, msg))
 
@@ -3426,9 +3434,7 @@ class HexHelperController:
     def _is_direct_gemini_active(self) -> bool:
         if self._commercial:
             return False
-        if self.cfg.coach_mode in ("off", "antigravity"):
-            return False
-        return bool(self.cfg.resolved_gemini_api_key())
+        return bool(self.cfg.active_direct_coach_provider())
 
     def _is_cloud_coach_ready(self) -> bool:
         if not self._commercial or self.cloud_client is None:
@@ -3627,21 +3633,44 @@ class HexHelperController:
             self._compute_and_broadcast_core_lifecycle()
             return
 
+        direct_provider = self.cfg.active_direct_coach_provider()
         if self._is_direct_gemini_active():
-            short_m = self.cfg.gemini_model.replace("gemini-", "G")
-            lvl_desc = (
-                f"自适应(最高 {self.cfg.gemini_thinking_level})"
-                if self.cfg.gemini_adaptive_thinking
-                else self.cfg.gemini_thinking_level
-            )
-            lbl = f"● Gemini · {short_m}"
-            hint = f"{self.cfg.gemini_model} ({lvl_desc}) 已就绪 · 选牌/阵亡/F6 自动推演"
-            self.edge_drawer.set_coach_online(True, label=lbl, ready_hint=hint)
-            self.lookup_window.set_coach_online(
-                True,
-                badge_text=f"● Gemini 直连 · {'自适应' if self.cfg.gemini_adaptive_thinking else self.cfg.gemini_thinking_level}",
-                banner_text=f"GEMINI API 直连参谋 · ● {self.cfg.gemini_model} ({lvl_desc}) 已就绪",
-            )
+            if direct_provider == "openai":
+                o_model = self.cfg.resolved_openai_model()
+                short_m = o_model[:18]
+                lbl = f"● OpenAI · {short_m}"
+                hint = f"OpenAI 兼容 ({o_model}) 已就绪 · 选牌/阵亡/F6 自动推演"
+                self.edge_drawer.set_coach_online(True, label=lbl, ready_hint=hint)
+                self.lookup_window.set_coach_online(
+                    True,
+                    badge_text=f"● OpenAI 兼容 · {short_m}",
+                    banner_text=f"OPENAI 兼容接口参谋 · ● {o_model} 已就绪",
+                )
+            elif direct_provider == "agy_cli":
+                agy_m = self.cfg.resolved_agy_model() or "默认模型"
+                lbl = f"● AGY CLI · {agy_m[:14]}"
+                hint = f"Antigravity CLI ({agy_m}) 已就绪 · 复用本机登录态"
+                self.edge_drawer.set_coach_online(True, label=lbl, ready_hint=hint)
+                self.lookup_window.set_coach_online(
+                    True,
+                    badge_text=f"● Antigravity CLI · {agy_m[:14]}",
+                    banner_text=f"ANTIGRAVITY CLI 无头参谋 · ● {agy_m} 已就绪",
+                )
+            else:
+                short_m = self.cfg.gemini_model.replace("gemini-", "G")
+                lvl_desc = (
+                    f"自适应(最高 {self.cfg.gemini_thinking_level})"
+                    if self.cfg.gemini_adaptive_thinking
+                    else self.cfg.gemini_thinking_level
+                )
+                lbl = f"● Gemini · {short_m}"
+                hint = f"{self.cfg.gemini_model} ({lvl_desc}) 已就绪 · 选牌/阵亡/F6 自动推演"
+                self.edge_drawer.set_coach_online(True, label=lbl, ready_hint=hint)
+                self.lookup_window.set_coach_online(
+                    True,
+                    badge_text=f"● Gemini 直连 · {'自适应' if self.cfg.gemini_adaptive_thinking else self.cfg.gemini_thinking_level}",
+                    banner_text=f"GEMINI API 直连参谋 · ● {self.cfg.gemini_model} ({lvl_desc}) 已就绪",
+                )
         elif self.cfg.coach_mode in ("auto", "antigravity") and self.bridge is not None and self.bridge.is_coach_online():
             self.edge_drawer.set_coach_online(True, label="● 外部参谋在线")
             self.lookup_window.set_coach_online(
@@ -3650,11 +3679,14 @@ class HexHelperController:
                 banner_text="外部本地桥接 (18421) · ● 在线已联通",
             )
         else:
-            mode_tip = (
-                "已关闭 AI 参谋 · 纯本地 5ms 大数据引擎"
-                if self.cfg.coach_mode == "off"
-                else "尚未填入 Gemini API Key（可在「AI 参谋」页填入后独立运行）"
-            )
+            if self.cfg.coach_mode == "off":
+                mode_tip = "已关闭 AI 参谋 · 纯本地 5ms 大数据引擎"
+            elif self.cfg.coach_mode == "agy_cli":
+                mode_tip = "未检测到本机 agy 命令（请先安装并运行 agy 登录，或在「AI 参谋」页指定路径）"
+            elif self.cfg.coach_mode == "openai":
+                mode_tip = "尚未配置 OpenAI 兼容接口 Key 或本地地址（可在「AI 参谋」页填入）"
+            else:
+                mode_tip = "尚未配置 AI 参谋（可在「AI 参谋」页选 Gemini / Antigravity CLI / OpenAI 兼容）"
             self.edge_drawer.set_coach_online(False, label="● 参谋未配置" if self.cfg.coach_mode != "off" else "● 纯本地引擎", ready_hint=mode_tip)
             self.lookup_window.set_coach_online(
                 False,
@@ -11721,6 +11753,7 @@ class HexHelperController:
                     _register_dispatched_id()
                     dispatched = True
             if self._is_direct_gemini_active() and self.gemini_coach is not None:
+                direct_provider = self.cfg.active_direct_coach_provider() or "gemini"
                 fast_picker_model = str(getattr(self.cfg, "gemini_picker_fast_model", "") or "gemini-3.8-flash")
                 is_picker_fast = req.trigger_reason == "augment_picking"
                 eff_model = fast_picker_model if (is_picker_fast and fast_picker_model) else self.cfg.gemini_model
@@ -11733,26 +11766,42 @@ class HexHelperController:
                     is_transformative=(is_tx_overhaul if req.trigger_reason == "augment_selected" else None),
                     fast_death=True,
                 )
-                short_m = eff_model.replace("gemini-", "G")
+                if direct_provider == "openai":
+                    pending_lbl = f"⏳ OpenAI ({self.cfg.resolved_openai_model()[:16]}) 推演中…"
+                elif direct_provider == "agy_cli":
+                    pending_lbl = f"⏳ AGY CLI ({self.cfg.resolved_agy_model()[:14] or '默认'}) 推演中…"
+                else:
+                    short_m = eff_model.replace("gemini-", "G")
+                    pending_lbl = f"⏳ {short_m} ({eff_lvl}) 推演中…"
                 if reason != "pre_death_warmup" or self._latest_advice is None:
-                    self.edge_drawer.set_coach_pending(True, pending_label=f"⏳ {short_m} ({eff_lvl}) 推演中…")
+                    self.edge_drawer.set_coach_pending(True, pending_label=pending_lbl)
                 _register_dispatched_id()
-                self.gemini_coach.submit(
-                    req,
-                    self.store,
-                    api_key=self.cfg.resolved_gemini_api_key(),
-                    model=self.cfg.gemini_model,
-                    thinking_level=self.cfg.gemini_thinking_level,
-                    adaptive_thinking=self.cfg.gemini_adaptive_thinking,
-                    proxy_url=self.cfg.proxy_url,
-                    base_url=self.cfg.resolved_gemini_base_url(),
-                    fast_picker_model=fast_picker_model,
-                    use_fast_picker_payload=(True if is_picker_fast else None),
-                    fast_death=True,
-                )
+                submit_kwargs: dict[str, Any] = {
+                    "api_key": self.cfg.resolved_gemini_api_key(),
+                    "model": self.cfg.gemini_model,
+                    "thinking_level": self.cfg.gemini_thinking_level,
+                    "adaptive_thinking": self.cfg.gemini_adaptive_thinking,
+                    "proxy_url": self.cfg.proxy_url,
+                    "base_url": self.cfg.resolved_gemini_base_url(),
+                    "fast_picker_model": fast_picker_model,
+                    "use_fast_picker_payload": (True if is_picker_fast else None),
+                    "fast_death": True,
+                }
+                if direct_provider != "gemini":
+                    submit_kwargs["provider"] = direct_provider
+                    submit_kwargs["openai_api_key"] = self.cfg.resolved_openai_api_key()
+                    submit_kwargs["openai_base_url"] = self.cfg.resolved_openai_base_url()
+                    submit_kwargs["openai_model"] = self.cfg.resolved_openai_model()
+                    submit_kwargs["agy_cli_path"] = self.cfg.agy_cli_path
+                    submit_kwargs["agy_model"] = self.cfg.resolved_agy_model()
+                self.gemini_coach.submit(req, self.store, **submit_kwargs)
                 dispatched = True
             elif self.cfg.coach_mode == "gemini":
                 self.edge_drawer.set_coach_error("请先在「AI 参谋」页填入 Gemini API Key")
+            elif self.cfg.coach_mode == "openai":
+                self.edge_drawer.set_coach_error("请先在「AI 参谋」页配置 OpenAI 兼容接口 Key 或本地 Base URL")
+            elif self.cfg.coach_mode == "agy_cli":
+                self.edge_drawer.set_coach_error("未找到本机 agy 可执行文件，请先安装并登录 Antigravity CLI")
             elif self._is_any_coach_online():
                 if reason != "pre_death_warmup" or self._latest_advice is None:
                     self.edge_drawer.set_coach_pending(True)
@@ -11872,13 +11921,22 @@ class HexHelperController:
             self.lookup_window.update_diagnostics(lines)
             return
 
+        direct_provider = self.cfg.active_direct_coach_provider()
         eff_key = self.cfg.resolved_gemini_api_key()
         th_mode = f"自适应<= {self.cfg.gemini_thinking_level}" if self.cfg.gemini_adaptive_thinking else self.cfg.gemini_thinking_level
-        gemini_state = (
-            f"直连就绪 ({mask_api_key(eff_key)} | {self.cfg.gemini_model} | {th_mode})"
-            if eff_key
-            else "未配置 Key"
-        )
+        if direct_provider == "openai":
+            o_key = self.cfg.resolved_openai_api_key()
+            o_key_s = mask_api_key(o_key) if o_key else "本地免Key"
+            o_url = self.cfg.resolved_openai_base_url() or "https://api.openai.com/v1"
+            gemini_state = f"OpenAI 兼容就绪 ({o_key_s} | {self.cfg.resolved_openai_model()} | {o_url})"
+        elif direct_provider == "agy_cli":
+            agy_exe = self.cfg.resolved_agy_cli_path()
+            agy_m = self.cfg.resolved_agy_model() or "默认模型"
+            gemini_state = f"Antigravity CLI 就绪 ({agy_exe} | {agy_m})"
+        elif eff_key:
+            gemini_state = f"Gemini 直连就绪 ({mask_api_key(eff_key)} | {self.cfg.gemini_model} | {th_mode})"
+        else:
+            gemini_state = "未配置"
         if self.gemini_coach is not None and self.gemini_coach.last_stats is not None:
             st = self.gemini_coach.last_stats
             gemini_state += f" · 上次 {st.latency_ms}ms / tok={st.total_tokens}"

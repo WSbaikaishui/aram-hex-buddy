@@ -3666,18 +3666,25 @@ class GeminiCoachClient:
         req: CoachRequestPayload,
         store: DataStore | None,
         *,
-        api_key: str,
+        api_key: str = "",
         model: str = "gemini-4-hydrogen",
         thinking_level: str = "medium",
         adaptive_thinking: bool = True,
         proxy_url: str = "",
         base_url: str = "",
+        provider: str = "gemini",
+        openai_api_key: str = "",
+        openai_base_url: str = "",
+        openai_model: str = "",
+        agy_cli_path: str = "",
+        agy_model: str = "",
         timeout_s: float | None = None,
         fast_picker_model: str = "",
         use_fast_picker_payload: bool | None = None,
         fast_death: bool = False,
     ) -> tuple[CoachAdvicePayload, GeminiCallStats]:
-        if not api_key or not api_key.strip():
+        norm_provider = (provider or "gemini").strip().lower()
+        if norm_provider == "gemini" and (not api_key or not api_key.strip()):
             raise ValueError("未配置 Gemini API Key")
 
         reason_norm = (req.trigger_reason or "").strip().lower()
@@ -3725,6 +3732,59 @@ class GeminiCoachClient:
             if timeout_s is None
             else max(1.0, float(timeout_s))
         )
+
+        if norm_provider in ("openai", "agy_cli"):
+            from hex_helper.coach.external_providers import (
+                call_agy_cli_json,
+                call_openai_compat_json,
+                map_thinking_to_agy_effort,
+            )
+
+            if norm_provider == "openai":
+                ext_resp = call_openai_compat_json(
+                    api_key=openai_api_key,
+                    base_url=openai_base_url,
+                    model=openai_model or eff_model,
+                    system_instruction=sys_instruction,
+                    prompt_text=prompt_text,
+                    response_schema=response_schema,
+                    proxy_url=proxy_url,
+                    timeout_s=req_timeout_s,
+                )
+                eff_level_out = "openai"
+            else:
+                agy_timeout_s = max(req_timeout_s, 30.0) if timeout_s is None else max(5.0, float(timeout_s))
+                eff_level_out = map_thinking_to_agy_effort(eff_thinking)
+                ext_resp = call_agy_cli_json(
+                    agy_cli_path=agy_cli_path,
+                    model=agy_model,
+                    thinking_level=eff_level_out,
+                    system_instruction=sys_instruction,
+                    prompt_text=prompt_text,
+                    response_schema=response_schema,
+                    proxy_url=proxy_url,
+                    timeout_s=agy_timeout_s,
+                )
+            grounding_stats: dict[str, int] = {}
+            advice = ground_coach_advice(
+                ext_resp.parsed,
+                req,
+                store,
+                model=ext_resp.model,
+                thinking_level=eff_level_out,
+                stats_out=grounding_stats,
+            )
+            stats = GeminiCallStats(
+                model=ext_resp.model,
+                thinking_level=eff_level_out,
+                latency_ms=ext_resp.latency_ms,
+                total_tokens=ext_resp.total_tokens,
+                thought_tokens=ext_resp.thought_tokens,
+                output_tokens=ext_resp.output_tokens,
+                grounding_stats=grounding_stats,
+                input_tokens=ext_resp.input_tokens,
+            )
+            return advice, stats
 
         t0 = time.monotonic()
         gen_cfg: dict[str, Any] = {"thinking_level": eff_thinking} if eff_thinking else {}
@@ -3807,15 +3867,83 @@ class GeminiCoachClient:
     def test_connection(
         self,
         *,
-        api_key: str,
+        api_key: str = "",
         model: str = "gemini-4-hydrogen",
         thinking_level: str = "medium",
         adaptive_thinking: bool = True,
         proxy_url: str = "",
         base_url: str = "",
+        provider: str = "gemini",
+        openai_api_key: str = "",
+        openai_base_url: str = "",
+        openai_model: str = "",
+        agy_cli_path: str = "",
+        agy_model: str = "",
         timeout_s: float = 45.0,
     ) -> tuple[bool, str, int]:
-        """Run a real API roundtrip verifying API key, proxy, model, and warming up the connection pool."""
+        """Run a real API/CLI roundtrip verifying connectivity for Gemini, OpenAI-compatible, or Antigravity CLI."""
+        norm_provider = (provider or "gemini").strip().lower()
+        if norm_provider == "openai":
+            from hex_helper.coach.external_providers import call_openai_compat_json
+
+            target_model = (openai_model or "").strip() or "deepseek-chat"
+            t0 = time.monotonic()
+            try:
+                resp = call_openai_compat_json(
+                    api_key=openai_api_key,
+                    base_url=openai_base_url,
+                    model=target_model,
+                    system_instruction="Connectivity check.",
+                    prompt_text=f'Reply with valid JSON: {{"ok": true, "model": "{target_model}"}}',
+                    response_schema={
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}, "model": {"type": "string"}},
+                        "required": ["ok", "model"],
+                    },
+                    proxy_url=proxy_url,
+                    timeout_s=timeout_s,
+                )
+                if resp.parsed.get("ok"):
+                    return (
+                        True,
+                        f"连通成功（OpenAI 兼容）：{resp.model} · {resp.latency_ms}ms · tokens={resp.total_tokens}",
+                        resp.latency_ms,
+                    )
+                return False, f"OpenAI 兼容接口响应异常：{resp.raw_text[:120]}", resp.latency_ms
+            except Exception as exc:
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                return False, f"OpenAI 兼容连接失败 ({type(exc).__name__}): {exc}", latency_ms
+
+        if norm_provider == "agy_cli":
+            from hex_helper.coach.external_providers import call_agy_cli_json
+
+            t0 = time.monotonic()
+            try:
+                resp = call_agy_cli_json(
+                    agy_cli_path=agy_cli_path,
+                    model=agy_model,
+                    thinking_level="low",
+                    system_instruction="Connectivity check. Reply immediately without using any tools.",
+                    prompt_text='Reply with valid JSON: {"ok": true}',
+                    response_schema={
+                        "type": "object",
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"],
+                    },
+                    proxy_url=proxy_url,
+                    timeout_s=timeout_s,
+                )
+                if resp.parsed.get("ok"):
+                    return (
+                        True,
+                        f"连通成功（Antigravity CLI）：{resp.model} · {resp.latency_ms}ms · tokens={resp.total_tokens}",
+                        resp.latency_ms,
+                    )
+                return False, f"Antigravity CLI 响应异常：{resp.raw_text[:120]}", resp.latency_ms
+            except Exception as exc:
+                latency_ms = int((time.monotonic() - t0) * 1000)
+                return False, f"Antigravity CLI 连接失败 ({type(exc).__name__}): {exc}", latency_ms
+
         if not api_key or not api_key.strip():
             return False, "请先填入 Gemini API Key（或设置 GEMINI_API_KEY 环境变量）", 0
 
@@ -3919,6 +4047,12 @@ class _PendingGeminiJob:
     adaptive_thinking: bool
     proxy_url: str
     base_url: str = ""
+    provider: str = "gemini"
+    openai_api_key: str = ""
+    openai_base_url: str = ""
+    openai_model: str = ""
+    agy_cli_path: str = ""
+    agy_model: str = ""
     gen: int = 0
     lane: str = ""
     fast_picker_model: str = ""
@@ -4049,6 +4183,12 @@ class GeminiCoachWorker:
         adaptive_thinking: bool = True,
         proxy_url: str,
         base_url: str = "",
+        provider: str = "gemini",
+        openai_api_key: str = "",
+        openai_base_url: str = "",
+        openai_model: str = "",
+        agy_cli_path: str = "",
+        agy_model: str = "",
         fast_picker_model: str = "",
         use_fast_picker_payload: bool | None = None,
         fast_death: bool = False,
@@ -4070,6 +4210,12 @@ class GeminiCoachWorker:
                 adaptive_thinking=adaptive_thinking,
                 proxy_url=proxy_url,
                 base_url=base_url,
+                provider=provider,
+                openai_api_key=openai_api_key,
+                openai_base_url=openai_base_url,
+                openai_model=openai_model,
+                agy_cli_path=agy_cli_path,
+                agy_model=agy_model,
                 gen=gen,
                 lane=lane,
                 fast_picker_model=fast_picker_model,
@@ -4165,6 +4311,13 @@ class GeminiCoachWorker:
             }
             if job.base_url:
                 advise_kwargs["base_url"] = job.base_url
+            if (job.provider or "gemini").strip().lower() != "gemini":
+                advise_kwargs["provider"] = job.provider
+                advise_kwargs["openai_api_key"] = job.openai_api_key
+                advise_kwargs["openai_base_url"] = job.openai_base_url
+                advise_kwargs["openai_model"] = job.openai_model
+                advise_kwargs["agy_cli_path"] = job.agy_cli_path
+                advise_kwargs["agy_model"] = job.agy_model
             if job.fast_picker_model:
                 advise_kwargs["fast_picker_model"] = job.fast_picker_model
             if job.use_fast_picker_payload is not None:
