@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from hex_helper.data.aramhex_sync import AramHexSyncer
 from hex_helper.data.static_assets import StaticAssetsManager
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def prepare_seed_cache(out_dir: Path, *, proxy_url: str = "") -> Path:
+    _configure_utf8_stdio()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     syncer = AramHexSyncer(out_dir, proxy_url=proxy_url)
@@ -34,10 +46,12 @@ def prepare_seed_cache(out_dir: Path, *, proxy_url: str = "") -> Path:
 
     static = StaticAssetsManager(out_dir, proxy_url=proxy_url)
     try:
-        static.ensure_static_data()
+        static.sync_all(progress_cb=lambda msg: print(f"[seed] {msg}"))
         print("[seed] Synced static champion/item/augment catalogs")
     except Exception as exc:
         print(f"[seed] Warning: static catalog sync partial ({exc})")
+    finally:
+        static.close()
     return out_dir
 
 

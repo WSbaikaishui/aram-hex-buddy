@@ -195,18 +195,13 @@ a = Analysis(
     optimize=0,
 )
 
-# Defensive commercial strip: ensure zero google.genai / google.* / hex_helper.devlab / agent_bridge entries sneak into PYZ/datas
+# Defensive strip: keep devlab/agent_bridge out of packaged builds, and strip google.* only in commercial builds
 _forbidden_exact = {
-    "google",
     "devlab",
     "hex_helper.devlab",
     "hex_helper.bridge.agent_bridge",
 }
 _forbidden_prefixes = (
-    "google.",
-    "google/",
-    "google\\",
-    "genai",
     "hex_helper.devlab.",
     "hex_helper/devlab",
     "hex_helper\\devlab",
@@ -216,9 +211,6 @@ _forbidden_prefixes = (
     "hex_helper.bridge.agent_bridge.",
 )
 _forbidden_data_tokens = (
-    "google/genai",
-    "google_genai",
-    "google/auth",
     "hex_helper/devlab",
     "hex_helper.devlab",
     "/devlab/",
@@ -228,6 +220,10 @@ _forbidden_data_tokens = (
     "/agent_bridge.",
     "/agent_bridge/",
 )
+if not _INCLUDE_DIRECT_GEMINI:
+    _forbidden_exact.add("google")
+    _forbidden_prefixes += ("google.", "google/", "google\\", "genai")
+    _forbidden_data_tokens += ("google/genai", "google_genai", "google/auth")
 
 
 def _is_forbidden_commercial_module(mod_name: str) -> bool:

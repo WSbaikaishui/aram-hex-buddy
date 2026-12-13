@@ -18,6 +18,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     timeout-minutes: 35
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: Checkout repository
@@ -62,8 +65,7 @@ jobs:
           python scripts/build_windows_release.py `
             --version "${{ steps.ver.outputs.version }}" `
             --edition dev `
-            --seed-cache-dir build/seed_cache `
-            --skip-clean-verify
+            --seed-cache-dir build/seed_cache
 
       - name: Compute SHA-256 checksum
         shell: pwsh
