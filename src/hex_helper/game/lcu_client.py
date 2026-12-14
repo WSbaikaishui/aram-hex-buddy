@@ -184,12 +184,15 @@ def parse_champ_select_session(
     spell1_id = 0
     spell2_id = 0
     my_skin_id = 0
+    team_side = ""
 
     for member in cs_payload.get("myTeam") or []:
         if not isinstance(member, dict):
             continue
         is_local = local_cell is not None and member.get("cellId") == local_cell
         if is_local:
+            team = _safe_int(member.get("team") or member.get("teamId"), 0)
+            team_side = {1: "蓝方", 2: "红方", 100: "蓝方", 200: "红方"}.get(team, "")
             spell1_id = max(0, _safe_int(member.get("spell1Id"), 0))
             spell2_id = max(0, _safe_int(member.get("spell2Id"), 0))
             my_skin_id = max(0, _safe_int(member.get("selectedSkinId"), 0))
@@ -234,6 +237,7 @@ def parse_champ_select_session(
             trade_states.append(trade.strip())
 
     return ChampSelectState(
+        team_side=team_side,
         queue_id=queue_id,
         game_mode=game_mode,
         is_mayhem=is_mayhem,

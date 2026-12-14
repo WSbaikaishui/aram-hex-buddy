@@ -170,6 +170,7 @@ class AugmentComboOverlay(QWidget):
         self._selected_count: int | None = None
         self._locale_store: Any = None
         self._last_plan: ComboPlan | None = None
+        self._pill_verdict: PickerComboVerdict | None = None
         self._last_verdict: PickerComboVerdict | None = None
         self._last_verdict_sig: tuple | None = None
         self._picker_rows: list[QWidget] = []
@@ -1234,6 +1235,9 @@ class AugmentComboOverlay(QWidget):
             self._custom_pos = QPoint(aligned_x, self.y())
 
     def set_expanded(self, expanded: bool) -> None:
+        if expanded and self._pill_verdict is not None and self._mode == "plan":
+            self.enter_picker_mode(self._pill_verdict)
+            return
         was_visible = self.isVisible()
         was_expanded = self._expanded
         prev_left = self.x()
@@ -1491,6 +1495,9 @@ class AugmentComboOverlay(QWidget):
             self.pill_tag_lbl.setText("待机")
             self.pill_status_dot.setStyleSheet("border: none; background: transparent; color: #5B5A56; font-size: 9px;")
 
+        if self._pill_verdict is not None:
+            self._plan_pill_text = self.pill_tag_lbl.text()
+            self.pill_tag_lbl.setText(self.top_pill_lbl.text())
         self.profile_badge_lbl.setText(_clip(plan.profile.direction_label, 10))
 
         hero_disp = self._disp_hero(plan.hero_id, plan.hero_name)
@@ -1662,8 +1669,17 @@ class AugmentComboOverlay(QWidget):
             row.show()
             self._picker_rows.append(row)
 
-    def enter_picker_mode(self, verdict: PickerComboVerdict) -> None:
-        """Switch to 3/4-card live combo/downgrade diagnosis and auto-expand without stealing focus."""
+    def enter_picker_mode(self, verdict: PickerComboVerdict, *, auto_expand: bool = True) -> None:
+        """Keep the compact hint cheap until the player requests details."""
+        if self._pill_verdict is None:
+            self._plan_pill_text = self.pill_tag_lbl.text()
+        self._pill_verdict = verdict
+        kinds = {c.verdict for c in verdict.cards}
+        label = "冲突" if "conflict" in kinds else ("联动" if kinds & {"synergy", "gamble", "jackpot"} else "常规")
+        self.top_pill_lbl.setText(label)
+        self.pill_tag_lbl.setText(label)
+        if not auto_expand and not self._expanded:
+            return
         locale_tag = str(getattr(self._locale_store, "client_locale", "zh_cn") or "zh_cn")
         verdict_sig = (
             locale_tag,
@@ -1684,7 +1700,7 @@ class AugmentComboOverlay(QWidget):
                 for c in verdict.cards
             ),
         )
-        if self._mode == "picker" and self._expanded and verdict_sig == self._last_verdict_sig:
+        if self._mode == "picker" and (self._expanded or not auto_expand) and verdict_sig == self._last_verdict_sig:
             return
 
         self._last_verdict = verdict
@@ -1728,6 +1744,10 @@ class AugmentComboOverlay(QWidget):
     def exit_picker_mode(self) -> None:
         """Return cleanly to plan mode and restore prior collapsed/expanded preference."""
         self._last_verdict_sig = None
+        if self._pill_verdict is not None:
+            self._pill_verdict = None
+            self.top_pill_lbl.setText("联动")
+            self.pill_tag_lbl.setText(self._plan_pill_text)
         if self._mode != "picker":
             return
         self._mode = "plan"

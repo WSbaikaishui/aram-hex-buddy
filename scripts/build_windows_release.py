@@ -561,6 +561,21 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
         "artifacts": artifacts,
         "clean_env_verification": verify_report,
     }
+    if args.edition == "dev" and setup_exe_path is not None:
+        public = {
+            "version": args.version,
+            "changelog": os.environ.get("HEX_RELEASE_NOTES") or (
+                "新增清爽选卡、红蓝方提示和一键升级。选人或对局期间会等本局结束再重启。"
+                if args.version == "1.6.7-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
+            ),
+            "artifacts": {
+                key: {"name": Path(str(meta["path"])).name, "size": meta["bytes"], "sha256": meta["sha256"]}
+                for key, meta in artifacts.items() if key in ("portable_zip", "setup_exe")
+            },
+        }
+        (DIST_DIR / "update-manifest.json").write_text(
+            json.dumps(public, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
     manifest_path = DIST_DIR / "release_manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[build] Release manifest written: {manifest_path}")
@@ -569,7 +584,8 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build HexHelper Windows commercial release")
-    parser.add_argument("--version", default="1.0.0", help="Release version string")
+    default_version = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', EDITION_FILE.read_text(encoding="utf-8"), re.M)
+    parser.add_argument("--version", required=not default_version, help="Release version string")
     parser.add_argument("--edition", default="commercial", choices=("commercial", "dev"), help="Compiled edition")
     parser.add_argument("--cloud-api-base", default="", help="Optional override for DEFAULT_CLOUD_API_BASE")
     parser.add_argument("--seed-cache-dir", default="", help="Override source cache directory for bundled_seed")
@@ -579,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-binary", action="store_true", help="Verify frozen HexHelper.exe in clean PATH-stripped env")
     args = parser.parse_args(argv)
 
+    if not args.version:
+        args.version = default_version[1] + ("-personal" if args.edition == "dev" else "")
     run_build(args)
     return 0
 

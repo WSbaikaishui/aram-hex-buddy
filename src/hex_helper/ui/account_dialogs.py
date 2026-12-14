@@ -1908,6 +1908,7 @@ class UpdatePromptDialog(QDialog):
         cl_title = QLabel("更新内容说明：")
         cl_title.setStyleSheet("color: #C8AA6E; font-weight: bold; font-size: 11px; border: none; background: transparent;")
         self.changelog_lbl = QLabel((info.changelog or "").strip() or "包含性能优化、对局数据更新与稳定性提升。")
+        self.changelog_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.changelog_lbl.setWordWrap(True)
         self.changelog_lbl.setStyleSheet("color: #F0E6D2; font-size: 11px; border: none; background: transparent;")
         cl_lay.addWidget(cl_title)
@@ -1939,6 +1940,15 @@ class UpdatePromptDialog(QDialog):
         self.exit_app_btn.clicked.connect(self._on_force_exit_clicked)
         self.download_btn = HextechActionButton("立即下载并更新", variant="cyan", pointed_right=True, height=34)
         self.download_btn.clicked.connect(self._start_download)
+        if info.personal:
+            from hex_helper.cloud.updater import RELEASES
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            release = HextechActionButton("打开发布页", height=34)
+            release.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(RELEASES + "/latest")))
+            btn_row.addWidget(release)
+            self.download_btn.setText("下载并重启")
+            self.status_lbl.setText("校验通过后自动重启。选人或游戏中将等本局结束再应用。")
 
         if info.force_update:
             self.later_btn.setEnabled(False)
@@ -1996,6 +2006,9 @@ class UpdatePromptDialog(QDialog):
                     base_url=self._cloud_base_url,
                     progress_cb=on_progress,
                 )
+                if self._info.personal:
+                    from hex_helper.cloud.updater import prepare_update_zip
+                    path = prepare_update_zip(path, personal=True)
                 self._invoker.invoke.emit(lambda p=path: self._on_download_ok(p))
             except UpdateVerificationError as exc:
                 self._invoker.invoke.emit(lambda m=str(exc): self._on_download_fail(m))
@@ -2022,6 +2035,9 @@ class UpdatePromptDialog(QDialog):
     def _on_download_ok(self, artifact_path: Path) -> None:
         self._busy = False
         if self._closed:
+            if self._info.personal:
+                import shutil
+                shutil.rmtree(artifact_path, ignore_errors=True)
             return
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)

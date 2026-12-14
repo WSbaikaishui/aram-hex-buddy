@@ -40,11 +40,7 @@ set /a WAIT_COUNT=0
 tasklist /FI "PID eq %TARGET_PID%" /NH /FO CSV 2>nul | findstr /L /C:",\"%TARGET_PID%\"," >nul
 if errorlevel 1 goto wait_done
 set /a WAIT_COUNT+=1
-if %WAIT_COUNT% GEQ 30 (
-    taskkill /F /PID %TARGET_PID% >nul 2>&1
-    ping 127.0.0.1 -n 2 >nul
-    goto wait_done
-)
+if %WAIT_COUNT% GEQ 60 goto cleanup_fail
 ping 127.0.0.1 -n 2 >nul
 goto wait_loop
 

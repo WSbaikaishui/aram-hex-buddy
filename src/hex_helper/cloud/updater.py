@@ -1,9 +1,10 @@
-"""SHA-256 verified Windows client auto-updater for HexHelper Commercial Edition."""
+"""SHA-256 verified Windows client auto-updater for HexHelper Commercial and Personal Editions."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -68,11 +69,7 @@ set /a WAIT_COUNT=0
 tasklist /FI "PID eq %TARGET_PID%" /NH /FO CSV 2>nul | findstr /L /C:",\"%TARGET_PID%\"," >nul
 if errorlevel 1 goto wait_done
 set /a WAIT_COUNT+=1
-if %WAIT_COUNT% GEQ 30 (
-    taskkill /F /PID %TARGET_PID% >nul 2>&1
-    ping 127.0.0.1 -n 2 >nul
-    goto wait_done
-)
+if %WAIT_COUNT% GEQ 60 goto cleanup_fail
 ping 127.0.0.1 -n 2 >nul
 goto wait_loop
 
@@ -132,6 +129,7 @@ class UpdateInfo:
     dataset_updated_at: str = ""
     service_locked: bool = False
     service_lock_reason: str = ""
+    personal: bool = False
 
     @classmethod
     def from_manifest(cls, data: dict[str, Any], *, fallback_current_version: str = "") -> UpdateInfo:
@@ -268,13 +266,83 @@ def check_for_update(
     return UpdateInfo.from_manifest(data, fallback_current_version=clean_cur)
 
 
+RELEASES = "https://github.com/WSbaikaishui/aram-hex-buddy/releases"
+MIRRORS = ("https://ghfast.top/", "https://gh-proxy.com/")
+
+
+def personal_version(value: str) -> tuple[int, ...]:
+    match = re.fullmatch(r"v?([0-9]+[.][0-9]+[.][0-9]+)(?:-personal)?", value)
+    if not match:
+        raise ValueError("无效的亲友版版本号")
+    return tuple(map(int, match[1].split(".")))
+
+
+def parse_personal_manifest(data: dict, current: str) -> UpdateInfo:
+    version = str(data["version"]).removeprefix("v")
+    if not isinstance(data.get("changelog"), str):
+        raise UpdateVerificationError("更新清单缺少更新说明")
+    newer = personal_version(version) > personal_version(current)
+    for key, expected in (
+        ("portable_zip", f"HexHelper_v{version}_win64_portable.zip"),
+        ("setup_exe", f"HexHelper_Setup_v{version}_win64.exe"),
+    ):
+        asset = data["artifacts"][key]
+        if (asset["name"] != expected or type(asset["size"]) is not int or asset["size"] <= 0
+                or not _SHA256_RE.fullmatch(asset["sha256"].lower())):
+            raise UpdateVerificationError("更新清单文件名、大小或 SHA-256 无效")
+    package = data["artifacts"]["portable_zip"]
+    return UpdateInfo(current, version, newer, False, "",
+                      f"{RELEASES}/download/v{version}/{package['name']}",
+                      package["sha256"].lower(), package["size"], str(data["changelog"])[:600],
+                      personal=True)
+
+
+def check_personal_update(current: str) -> UpdateInfo:
+    # Avoid the REST API quota. A single mirror cannot supply both a forged hash and package.
+    url = RELEASES + "/latest/download/update-manifest.json"
+    previous = None
+    for prefix, system in (("", False), ("", True), *((p, True) for p in MIRRORS)):
+        try:
+            with httpx.Client(timeout=6, follow_redirects=True, trust_env=system) as client:
+                with client.stream("GET", prefix + url) as response:
+                    response.raise_for_status()
+                    payload = bytearray()
+                    for block in response.iter_bytes(chunk_size=8192):
+                        payload.extend(block)
+                        if len(payload) > 65536:
+                            raise UpdateVerificationError("更新清单过大")
+                    info = parse_personal_manifest(json.loads(payload), current)
+            if not prefix or previous == info:
+                return info
+            previous = info
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, UpdateError) as exc:
+            logger.debug("Release manifest unavailable: %s", exc)
+    raise UpdateError("无法确认最新版本，请稍后重试或查看发布页")
+
+
 def download_and_verify_update(
+    info: UpdateInfo, dest_dir: Path, *, base_url: str = "",
+    progress_cb: Callable[[int, int], None] | None = None, timeout_s: float = 120.0,
+) -> Path:
+    if not info.personal:
+        return _download_once(info, dest_dir, base_url=base_url, progress_cb=progress_cb, timeout_s=timeout_s)
+    for prefix, system in (("", False), *((p, True) for p in MIRRORS), ("", True)):
+        try:
+            return _download_once(info, dest_dir, progress_cb=progress_cb, timeout_s=min(timeout_s, 18),
+                                  prefix=prefix, system=system)
+        except UpdateError as exc:
+            last_error = exc
+    raise last_error
+
+
+def _download_once(
     info: UpdateInfo,
     dest_dir: Path,
     *,
     base_url: str = "",
     progress_cb: Callable[[int, int], None] | None = None,
     timeout_s: float = 120.0,
+    prefix: str = "", system: bool = False,
 ) -> Path:
     """Stream update package, enforce SHA-256 + size verification, and atomically move into dest_dir."""
     expected_sha = (info.sha256 or "").strip().lower()
@@ -292,8 +360,9 @@ def download_and_verify_update(
     downloaded = 0
 
     try:
-        with _new_zero_proxy_client(timeout_s) as client:
-            with client.stream("GET", target_url) as resp:
+        with (httpx.Client(timeout=timeout_s, follow_redirects=True, trust_env=True)
+              if system else _new_zero_proxy_client(timeout_s)) as client:
+            with client.stream("GET", prefix + target_url) as resp:
                 if resp.status_code != 200:
                     raise UpdateError(f"下载更新包失败 (HTTP {resp.status_code})")
 
@@ -309,6 +378,8 @@ def download_and_verify_update(
                     str(resp.url),
                     resp.headers.get("content-disposition", ""),
                 )
+                if info.personal:
+                    safe_name = Path(urlparse(info.download_url).path).name
                 dest_path = (resolved_root / safe_name).resolve()
                 if not dest_path.is_relative_to(resolved_root):
                     raise UpdateVerificationError(f"非法更新文件名：{safe_name}")
@@ -330,6 +401,8 @@ def download_and_verify_update(
                     hasher.update(chunk)
                     tmp_handle.write(chunk)
                     downloaded += len(chunk)
+                    if info.personal and downloaded > info.file_size:
+                        raise UpdateVerificationError("更新包超过清单大小")
                     if progress_cb is not None:
                         cur_pct = int((downloaded * 100) / total_bytes) if total_bytes > 0 else -1
                         if (downloaded - last_reported_bytes) >= 262144 or (
@@ -464,55 +537,79 @@ def launch_update_installer(artifact_path: Path, app_dir: Path, current_pid: int
         return
 
     if suffix == ".zip":
-        staging_dir = Path(tempfile.mkdtemp(prefix="hex_update_stage_")).resolve()
-        temp_bat_path: Path | None = None
-        try:
-            _safe_extract_zip(art, staging_dir)
-            _unwrap_single_root_if_needed(staging_dir)
-            (staging_dir / ".hex_update_stage_marker").write_text("hex-update-stage\n", encoding="utf-8")
-            src_bat: Path | None = None
-            try:
-                src_bat = _find_apply_update_script(target_dir)
-            except FileNotFoundError:
-                src_bat = None
-
-            fd, bat_name = tempfile.mkstemp(
-                dir=tempfile.gettempdir(),
-                prefix="hex_apply_update_",
-                suffix=".bat",
-            )
-            os.close(fd)
-            temp_bat_path = Path(bat_name).resolve()
-            bat_text = HARDENED_APPLY_UPDATE_BAT
-            if src_bat is not None:
-                try:
-                    candidate_text = src_bat.read_text(encoding="utf-8", errors="replace")
-                    if SAFE_APPLY_UPDATE_MARKER in candidate_text:
-                        bat_text = candidate_text
-                except OSError:
-                    pass
-            crlf_bytes = (
-                bat_text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n").encode("utf-8")
-            )
-            temp_bat_path.write_bytes(crlf_bytes)
-
-            stage_arg = _format_bat_dir_arg(staging_dir)
-            app_arg = _format_bat_dir_arg(target_dir)
-            subprocess.Popen(
-                ["cmd.exe", "/c", "call", str(temp_bat_path), str(int(current_pid)), stage_arg, app_arg],
-                cwd=tempfile.gettempdir(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                creationflags=win_flags,
-            )
-            temp_bat_path = None
-            return
-        except Exception:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            if temp_bat_path is not None:
-                temp_bat_path.unlink(missing_ok=True)
-            raise
-
+        staging_dir = prepare_update_zip(art)
+        launch_staged_update(staging_dir, target_dir, current_pid)
+        return
     raise ValueError(f"不支持的更新包格式：{art.suffix}")
+
+
+def prepare_update_zip(art: Path, *, personal: bool = False) -> Path:
+    staging_dir = Path(tempfile.mkdtemp(prefix="hex_update_stage_")).resolve()
+    try:
+        _safe_extract_zip(art, staging_dir)
+        _unwrap_single_root_if_needed(staging_dir)
+        if personal:
+            if not (staging_dir / "HexHelper.exe").is_file() or not (staging_dir / "_internal").is_dir():
+                raise UpdateVerificationError("便携包缺少主程序或运行库")
+            # Only deploy the application. Never copy bundled settings over local files.
+            for entry in staging_dir.iterdir():
+                if entry.name not in {"HexHelper.exe", "_internal"}:
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
+        return staging_dir
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+
+def launch_staged_update(staging_dir: Path, target_dir: Path, current_pid: int, *, personal: bool = False) -> None:
+    win_flags = (_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+    temp_bat_path = None
+    try:
+        (staging_dir / ".hex_update_stage_marker").write_text("hex-update-stage\n", encoding="utf-8")
+        src_bat: Path | None = None
+        try:
+            src_bat = _find_apply_update_script(target_dir)
+        except FileNotFoundError:
+            src_bat = None
+
+        fd, bat_name = tempfile.mkstemp(
+            dir=tempfile.gettempdir(),
+            prefix="hex_apply_update_",
+            suffix=".bat",
+        )
+        os.close(fd)
+        temp_bat_path = Path(bat_name).resolve()
+        bat_text = HARDENED_APPLY_UPDATE_BAT
+        if src_bat is not None and not personal:
+            try:
+                candidate_text = src_bat.read_text(encoding="utf-8", errors="replace")
+                if SAFE_APPLY_UPDATE_MARKER in candidate_text:
+                    bat_text = candidate_text
+            except OSError:
+                pass
+        crlf_bytes = (
+            bat_text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n").encode("utf-8")
+        )
+        temp_bat_path.write_bytes(crlf_bytes)
+
+        stage_arg = _format_bat_dir_arg(staging_dir)
+        app_arg = _format_bat_dir_arg(target_dir)
+        subprocess.Popen(
+            ["cmd.exe", "/c", "call", str(temp_bat_path), str(int(current_pid)), stage_arg, app_arg],
+            cwd=tempfile.gettempdir(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=win_flags,
+        )
+        temp_bat_path = None
+        return
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        if temp_bat_path is not None:
+            temp_bat_path.unlink(missing_ok=True)
+        raise

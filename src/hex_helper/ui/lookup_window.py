@@ -774,9 +774,19 @@ class LookupWindow(QWidget):
         sb.addWidget(self.mode_prism_btn)
         sb.addWidget(self.mode_high_btn)
         sb.addStretch(1)
+        if not self._commercial:
+            self.update_action = HextechActionButton("检查更新", height=26)
+            self.update_action.clicked.connect(lambda: self._on_check_update and self._on_check_update())
+            sb.addWidget(self.update_action)
         sb.addWidget(self.status_lbl)
         sb.addWidget(recap_group)
         root.addWidget(subbar)
+        from hex_helper.setup.preflight import fullscreen_hint
+        hint = fullscreen_hint(self._cfg.lol_install_dir)
+        if hint:
+            guide = QLabel(hint)
+            guide.setStyleSheet("padding: 5px 16px; color: #FDE68A; background: #252332;")
+            root.addWidget(guide)
 
         # === 3. Main Stacked Pages ===
         self.pages = QStackedWidget()
@@ -823,7 +833,7 @@ class LookupWindow(QWidget):
         grip = QSizeGrip(self)
         grip.setFixedSize(14, 14)
 
-        fl.addWidget(self.cal_btn)
+        self.advanced_layout.addWidget(self.cal_btn)
         fl.addWidget(sync_btn)
         fl.addWidget(self.feedback_btn)
         if self.community_group_btn is not None:
@@ -2518,13 +2528,31 @@ class LookupWindow(QWidget):
             self._apply_lock_all_ui(False)
 
     def set_update_status(self, text: str, *, is_error: bool = False) -> None:
-        if not self._commercial or not hasattr(self, "update_status_lbl"):
+        if not self._commercial:
+            import re as _re
+            self.update_action.setToolTip(text)
+            from PySide6.QtGui import QFontMetrics
+            raw_title = "升级失败 · 重试" if is_error else text.replace("-personal", "") or "检查更新"
+            m_ver = _re.search(r"v?\d+\.\d+\.\d+", raw_title)
+            if not is_error and "一键升级" in raw_title and m_ver:
+                title = f"新版 {m_ver.group(0)} · 一键升级"
+            else:
+                title = raw_title
+            metrics = QFontMetrics(display_font(9, bold=True, letter_spacing=0.4))
+            title = metrics.elidedText(title, Qt.TextElideMode.ElideRight, 190)
+            self.update_action.setText(title)
+            self.update_action.setMinimumWidth(max(80, min(214, metrics.horizontalAdvance(title) + 24)))
+            self.update_action.setMaximumWidth(214)
+            self.update_action.variant = "cyan" if "一键升级" in title else "gold"
+            self.status_lbl.setVisible(len(title) <= 8)
+        if not hasattr(self, "update_status_lbl"):
             return
         if not text:
             self.update_status_lbl.hide()
             return
         color = "#F87171" if is_error else "#0AC8B9"
         self.update_status_lbl.setStyleSheet(f"border: none; background: transparent; color: {color}; font-size: 11px;")
+        self.update_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.update_status_lbl.setText(text)
         self.update_status_lbl.show()
 
@@ -2620,6 +2648,7 @@ class LookupWindow(QWidget):
 
         form_card = HextechInteractiveCard("#38BDF8")
         fl = QVBoxLayout(form_card)
+        self.advanced_layout = fl
         fl.setContentsMargins(14, 7, 14, 7)
         fl.setSpacing(4)
 
@@ -2703,7 +2732,7 @@ class LookupWindow(QWidget):
         chk_grid.addWidget(self.peek_chk, 0, 0)
         chk_grid.addWidget(self.combo_overlay_chk, 0, 1)
         chk_grid.addWidget(self.force_mode_chk, 1, 0)
-        chk_grid.addWidget(self.coach_auto_chk, 1, 1)
+
         chk_grid.addWidget(self.auto_first_prismatic_chk, 2, 0)
         chk_grid.addWidget(self.smart_picker_gate_chk, 2, 1)
 
@@ -2726,10 +2755,10 @@ class LookupWindow(QWidget):
         rec_row = QHBoxLayout()
         rec_row.setContentsMargins(0, 0, 0, 0)
         rec_row.setSpacing(12)
-        rec_row.addWidget(self.screen_recording_chk)
+
         rec_row.addWidget(self.drawer_build_recs_chk)
         rec_row.addStretch(1)
-        chk_grid.addLayout(rec_row, 4, 0)
+
 
         # P0-3: Compact Data Band Mode Selector in unused chk_grid cell (3, 1) to preserve 940x610 vertical budget
         band_row = QHBoxLayout()
@@ -2793,7 +2822,7 @@ class LookupWindow(QWidget):
         locale_row.addWidget(self.client_locale_combo)
         locale_row.addWidget(self.locale_ocr_hint_lbl, 1)
         locale_row.addWidget(self.install_tw_ocr_btn)
-        chk_grid.addLayout(locale_row, 4, 1)
+
 
         chk_grid.setColumnStretch(0, 1)
         chk_grid.setColumnStretch(1, 1)
@@ -2865,7 +2894,6 @@ class LookupWindow(QWidget):
         self.reset_overlay_sizes_btn.clicked.connect(
             lambda: self._on_reset_overlay_sizes and self._on_reset_overlay_sizes()
         )
-        save_row.addWidget(save_btn)
         save_row.addWidget(self.toggle_combo_btn)
         save_row.addWidget(self.reset_overlay_sizes_btn)
         if not self._commercial:
@@ -2873,6 +2901,53 @@ class LookupWindow(QWidget):
             self.seal_sandbox_btn.clicked.connect(self.open_seal_sandbox)
             save_row.addWidget(self.seal_sandbox_btn)
         save_row.addStretch(1)
+        common_card = HextechInteractiveCard("#0AC8B9")
+        cl = QVBoxLayout(common_card)
+        cl.setContentsMargins(16, 12, 16, 12)
+        cl.setSpacing(10)
+        common_hdr = QLabel("常用设置 · 开箱即用")
+        common_hdr.setFont(display_font(10, bold=True, letter_spacing=0.4))
+        common_hdr.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
+        cl.addWidget(common_hdr)
+        common = QGridLayout()
+        common.setHorizontalSpacing(20)
+        common.setVerticalSpacing(8)
+        self.clean_chk = QCheckBox("清爽模式 · 选卡时收起联动详情")
+        self.clean_chk.setChecked(self._cfg.clean_overlay_mode)
+        self.picker_chk = QCheckBox("自动识别海克斯选卡")
+        self.picker_chk.setChecked(self._cfg.picker_recognition_enabled)
+        self.coach_auto_chk.setText("自动请 AI 参谋分析")
+        common.addWidget(self.picker_chk, 0, 0)
+        common.addWidget(self.clean_chk, 0, 1)
+        common.addWidget(self.coach_auto_chk, 1, 0)
+        common.addWidget(self.screen_recording_chk, 1, 1)
+        common.addLayout(rec_row, 2, 0)
+        common.addLayout(locale_row, 2, 1)
+        common.setColumnStretch(0, 1)
+        common.setColumnStretch(1, 1)
+        cl.addLayout(common)
+        common_tip = QLabel("关闭「录屏/截屏显示」可自动隐藏局内浮窗；小条穿透时按 F7 展开联动详情。")
+        common_tip.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 11px;")
+        cl.addWidget(common_tip)
+        advanced = QPushButton("进阶设置 · 校准、数据、快捷键与诊断")
+        advanced.setCheckable(True)
+        advanced.setMinimumHeight(28)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        actions.addWidget(save_btn)
+        actions.addWidget(advanced)
+        if not self._commercial:
+            upgrade = HextechActionButton("检查 / 一键升级", variant="cyan", height=28)
+            upgrade.setMinimumWidth(128)
+            upgrade.clicked.connect(lambda: self._on_check_update and self._on_check_update())
+            actions.addWidget(upgrade)
+            self.update_status_lbl = QLabel()
+            self.update_status_lbl.setWordWrap(True)
+            self.update_status_lbl.hide()
+            cl.addWidget(self.update_status_lbl)
+        actions.addStretch(1)
+        cl.addLayout(actions)
+        lay.addWidget(common_card)
         fl.addLayout(save_row)
         lay.addWidget(form_card)
 
@@ -2894,11 +2969,22 @@ class LookupWindow(QWidget):
         diag_hdr_row.addWidget(self.diag_feedback_btn)
         self.diag_text = QTextEdit()
         self.diag_text.setReadOnly(True)
+        self.diag_text.setMinimumHeight(90)
         dl.addLayout(diag_hdr_row)
         dl.addWidget(self.diag_text, 1)
         lay.addWidget(diag_card, 1)
-
-        self.pages.addWidget(page)
+        lay.addStretch(1)
+        form_card.hide()
+        diag_card.hide()
+        advanced.toggled.connect(form_card.setVisible)
+        advanced.toggled.connect(diag_card.setVisible)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        self.pages.addWidget(scroll)
 
     @staticmethod
     def _scout_rating_color(rating: int, is_unrated: bool = False) -> str:
@@ -3814,6 +3900,9 @@ class LookupWindow(QWidget):
         self._cfg.auto_peek_on_death = self.peek_chk.isChecked()
         self._cfg.combo_overlay_enabled = self.combo_overlay_chk.isChecked()
         self._cfg.force_all_modes = self.force_mode_chk.isChecked()
+        self._cfg.clean_overlay_mode = self.clean_chk.isChecked()
+        self._cfg.combo_auto_popup_on_picker = not self._cfg.clean_overlay_mode
+        self._cfg.picker_recognition_enabled = self.picker_chk.isChecked()
         self._cfg.auto_trigger_coach = self.coach_auto_chk.isChecked()
         self._cfg.auto_first_prismatic_mode = self.auto_first_prismatic_chk.isChecked()
         self._cfg.smart_picker_ai_gate = self.smart_picker_gate_chk.isChecked()

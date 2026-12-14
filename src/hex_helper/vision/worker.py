@@ -81,6 +81,7 @@ class VisionTickContext:
     # Optional fields for active transmute / picker context
     pending_transmute: Any = None
     active_cards: tuple[Any, ...] = ()
+    picker_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -697,7 +698,9 @@ class HexVisionWorker:
         roi_crops: dict[str, Any] = {}
         detect_ms = 0.0
         excl_list = list(ctx.exclude_rects)
-        if self._detector is not None:
+        if not ctx.picker_enabled:
+            picker_result = PickerDetectionResult(False, False, False, ())
+        elif self._detector is not None:
             t_det0 = time.perf_counter()
             want_crops = bool(ctx.devlab_active and ctx.devlab_roi_snapshots)
             try:

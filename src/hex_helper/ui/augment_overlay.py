@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, QRectF, Qt, QVariantAnimation
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter
@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from hex_helper.scoring.destiny import DestinyItemRec
 from hex_helper.scoring.tier import AugmentScore, UnifiedAugmentDecision
 from hex_helper.ui.hextech_widgets import HextechShimmerBar
-from hex_helper.ui.theme import BASE_OVERLAY_QSS, RARITY_COLORS, tier_badge_qss
+from hex_helper.ui.theme import BASE_OVERLAY_QSS, tier_badge_qss
 from hex_helper.ui.win32_window import apply_capture_exclusion, physical_rect_to_logical, show_no_activate
 
 
@@ -42,12 +42,22 @@ def _compact_sample_text(score: AugmentScore) -> str:
     return f"{score.games}场"
 
 
+def prioritize_cards(items: list[AugmentBadgeRenderItem]) -> list[AugmentBadgeRenderItem]:
+    best = next((i for i in items if i.ai_recommended), None)
+    if best is None:
+        best = next((i for i in items if i.is_best and not i.ai_downgraded_local_best), None)
+    if best is None:
+        best = next((i for i in items if i.score.tier == "S+" and not i.uncertain), None)
+    return [replace(i, is_best=i is best, ai_recommended=i is best and i.ai_recommended) for i in items]
+
+
 class _SingleBadgeCard(QFrame):
     def __init__(
         self,
         item: AugmentBadgeRenderItem,
         animate_sheen: bool = True,
         card_width: int = 258,
+        clean: bool = False,
     ) -> None:
         super().__init__()
         self._is_best = bool(item.ai_recommended or (item.is_best and not item.ai_downgraded_local_best))
@@ -56,7 +66,7 @@ class _SingleBadgeCard(QFrame):
         u = item.unified
 
         self.setObjectName("PanelRoot")
-        if item.ai_recommended or (u is not None and u.overridden_by_combo):
+        if item.ai_recommended or (self._is_best and u is not None and u.overridden_by_combo):
             self.setStyleSheet(
                 "QFrame#PanelRoot { background-color: rgba(9, 20, 40, 246); "
                 "border: 2px solid #0AC8B9; border-top: 3px solid #F0E6D2; border-radius: 2px; }"
@@ -66,16 +76,10 @@ class _SingleBadgeCard(QFrame):
                 "QFrame#PanelRoot { background-color: rgba(9, 20, 40, 246); "
                 "border: 2px solid #C89B3C; border-top: 3px solid #F0E6D2; border-radius: 2px; }"
             )
-        elif item.ai_downgraded_local_best:
-            self.setStyleSheet(
-                "QFrame#PanelRoot { background-color: rgba(1, 10, 19, 238); "
-                "border: 1px solid #785A28; border-top: 2px solid #C89B3C; border-radius: 2px; }"
-            )
         else:
-            rarity_color = RARITY_COLORS.get(item.score.rarity, ("#785A28", ""))[0]
             self.setStyleSheet(
-                f"QFrame#PanelRoot {{ background-color: rgba(1, 10, 19, 238); "
-                f"border: 1px solid #463714; border-top: 2px solid {rarity_color}; border-radius: 2px; }}"
+                "QFrame#PanelRoot { background: rgba(12, 20, 32, 218); "
+                "border: 1px solid rgba(148,163,184,60); border-radius: 6px; }"
             )
 
         card_w = max(168, min(258, int(card_width)))
@@ -124,7 +128,7 @@ class _SingleBadgeCard(QFrame):
             else:
                 t_qss = f"{t_qss} padding: 1px 5px; font-size: 11px;"
             t_lbl.setStyleSheet(t_qss)
-        elif u is not None and u.overridden_by_combo:
+        elif self._is_best and u is not None and u.overridden_by_combo:
             tier_text = "◈反超首选" if ultra_compact else ("◈ 反超首选" if narrow_top else "◈ 联动反超首选")
             t_pad = "1px 2px" if ultra_compact else ("1px 3px" if compact else ("1px 4px" if narrow_top else "1px 5px"))
             t_fs = "9px" if compact else "11px"
@@ -150,7 +154,7 @@ class _SingleBadgeCard(QFrame):
             t_lbl.setStyleSheet(t_qss)
         top.addWidget(t_lbl)
 
-        if u is not None and item.score.games >= 30:
+        if not clean and u is not None and item.score.games >= 30:
             hs_color = (
                 "#F0E6D2"
                 if (item.ai_recommended or (item.is_best and not item.ai_downgraded_local_best) or u.final_hex_score >= 78.0)
@@ -195,7 +199,8 @@ class _SingleBadgeCard(QFrame):
             if stat_tooltip:
                 delta_tip = f"{delta_tip} · {stat_tooltip}"
             d_lbl.setToolTip(delta_tip)
-        else:
+            top.addWidget(d_lbl)
+        elif not clean:
             if pct is not None:
                 d_color = (
                     "#0AC8B9"
@@ -210,7 +215,7 @@ class _SingleBadgeCard(QFrame):
             if stat_tooltip:
                 d_lbl.setToolTip(stat_tooltip)
 
-        top.addWidget(d_lbl)
+            top.addWidget(d_lbl)
         lay.addLayout(top)
 
         # Anchor 2 (Mid row): Clean 2-item strip (raw win rate + compact sample; percentile moved to tooltip)
@@ -244,7 +249,22 @@ class _SingleBadgeCard(QFrame):
             d_hint_txt = str(raw_d_hint or "").strip()
             d_warn_txt = str(getattr(item, "destiny_warning", "") or "").strip()
 
-        if d_hint_txt or d_warn_txt:
+        if clean:
+            conflict = u and u.shift_kind == "conflict"
+            reason = ((u.shift_reason or "与现有强化冲突") if conflict else
+                      d_warn_txt or d_hint_txt or (u and u.shift_reason) or item.archetype_hint)
+            if not reason and item.destiny_items:
+                reason = "搭配 " + item.destiny_items[0].name
+            reason = reason or ("按 F2 重扫" if item.uncertain else
+                                ("样本较少，谨慎选择" if item.score.games < 30 else f"胜率差 {delta_pct:+.1f}%"))
+            line = QLabel()
+            line.setTextFormat(Qt.TextFormat.PlainText)
+            line.setText(line.fontMetrics().elidedText(str(reason), Qt.TextElideMode.ElideRight, card_w - h_pad*2 - 6))
+            line.setToolTip(str(reason))
+            color = "#FCA5A5" if conflict or d_warn_txt else "#CBD5E1"
+            line.setStyleSheet(f"background: transparent; border: none; color: {color};")
+            lay.addWidget(line)
+        elif d_hint_txt or d_warn_txt:
             d_fs = "10px" if compact else "11px"
             if d_hint_txt:
                 d_color = "#0AC8B9" if ("(+" in d_hint_txt and not d_warn_txt) else "#C8AA6E"
@@ -308,6 +328,15 @@ class _SingleBadgeCard(QFrame):
             u_lbl.setStyleSheet("border: none; background: transparent; color: #FDBA74; font-size: 11px;")
             lay.addWidget(u_lbl)
 
+        if clean:
+            t_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2; font-weight: bold;")
+        if not self._is_best:
+            for label in self.findChildren(QLabel):
+                if label is wr_lbl or (clean and label is line):
+                    continue
+                warning = any(c in label.styleSheet() for c in ("#FCA5A5", "#FECACA", "#DC2626"))
+                color = "#FCA5A5" if warning else "#ACBACE"
+                label.setStyleSheet(f"border: none; background: transparent; color: {color}; font-size: 11px;")
         if self._is_best and animate_sheen:
             anim = QVariantAnimation(self)
             anim.setDuration(460)
@@ -420,7 +449,10 @@ class AugmentBadgesOverlay(QWidget):
         reroll_banner: str = "",
         gate_skipped_hint: str = "",
     ) -> None:
+        items = prioritize_cards(items)
+        clean = getattr(self, "clean_mode", False)
         render_sig = (
+            clean,
             screen_rect,
             coach_augment_tip,
             bool(coach_pending),
@@ -488,7 +520,7 @@ class AugmentBadgesOverlay(QWidget):
 
         for item in items:
             # Zero 60fps sheen/slide animation on in-game layered overlay -> zero DWM UpdateLayeredWindow flood
-            card = _SingleBadgeCard(item, animate_sheen=False, card_width=badge_w)
+            card = _SingleBadgeCard(item, animate_sheen=False, card_width=badge_w, clean=clean)
             card.setParent(self)
             card.adjustSize()
 

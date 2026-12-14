@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. 1.6.6-personal)"
+        description: "Release version tag (e.g. 1.6.7-personal)"
         required: false
-        default: "1.6.6-personal"
+        default: "1.6.7-personal"
   push:
     branches: ["main", "main-custom"]
     tags: ["v*"]
@@ -41,7 +41,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m pytest tests/test_personal_edition_enhancements.py tests/test_gemini_coach.py tests/test_coach_payload_and_cloud_evolution.py tests/test_v158_legacy_telemetry_notice.py tests/test_config.py tests/test_v156_p2_drawer_and_overlay.py tests/test_v156_p2_scoring_engine.py tests/test_v156_p2_vision.py tests/test_v158_high_band_split_ui.py tests/test_uninstall_safety.py -q
+          python -m pytest tests/test_personal_update.py tests/test_personal_edition_enhancements.py tests/test_gemini_coach.py tests/test_coach_payload_and_cloud_evolution.py tests/test_v158_legacy_telemetry_notice.py tests/test_config.py tests/test_v156_p2_drawer_and_overlay.py tests/test_v156_p2_scoring_engine.py tests/test_v156_p2_vision.py tests/test_v158_high_band_split_ui.py tests/test_uninstall_safety.py -q
 
       - name: Hydrate latest aramhex-data (16.24+) into seed cache
         run: |
@@ -56,11 +56,13 @@ jobs:
           } elseif ("${{ github.ref_type }}" -eq "tag") {
             $v = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $v = "1.6.6-personal"
+            $v = "1.6.7-personal"
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Build Windows Setup EXE & portable zip (personal edition)
+        env:
+          HEX_RELEASE_NOTES: ${{ vars.HEX_RELEASE_NOTES }}
         run: |
           python scripts/build_windows_release.py `
             --version "${{ steps.ver.outputs.version }}" `
@@ -134,4 +136,5 @@ jobs:
             dist/HexHelper_Setup_v*_win64.exe.sha256
             dist/HexHelper_v*_win64_portable.zip
             dist/HexHelper_v*_win64_portable.zip.sha256
+            dist/update-manifest.json
           generate_release_notes: true

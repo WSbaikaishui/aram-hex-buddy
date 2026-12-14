@@ -31,6 +31,7 @@ class ChampSelectState:
     game_id: int = 0
     trade_states: list[str] = field(default_factory=list)
     my_skin_id: int = 0
+    team_side: str = ""
 
 
 @dataclass(frozen=True)

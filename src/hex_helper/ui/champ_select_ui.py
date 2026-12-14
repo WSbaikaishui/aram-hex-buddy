@@ -477,7 +477,9 @@ class ChampSelectOverlay(QWidget):
     def _apply_header_density(self, w: int) -> None:
         narrow = w < 342
         self.icon_lbl.setVisible(not narrow)
-        self.title_lbl.setText("选人决策" if narrow else "海克斯大乱斗 · 选人决策")
+        side = getattr(self._last_state, "team_side", "")
+        title = "选人决策" if narrow else "海克斯大乱斗 · 选人决策"
+        self.title_lbl.setText(f"{side} · {title}" if side else title)
 
     def _layout_corner_grips(self) -> None:
         rw = self.root.width()
@@ -940,6 +942,7 @@ class ChampSelectOverlay(QWidget):
         data_band_mode: str | None = None,
     ) -> None:
         self._last_state = state
+        self._apply_header_density(self._custom_w or self.DEFAULT_W)
         self._last_store = store
         if data_band_mode is not None:
             self.set_data_band_mode(data_band_mode)

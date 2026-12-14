@@ -372,3 +372,21 @@ def run_windows_preflight(
         ),
     ]
     return PreflightReport(items=items, lol_install=lol_info)
+
+
+def fullscreen_hint(install_dir: str) -> str:
+    """Read the detected installation only. Leave Riot's synced settings untouched."""
+    import configparser
+    if install_dir:
+        for folder in ("Config", "Game/Config"):
+            cfg = configparser.ConfigParser(strict=False, interpolation=None)
+            try:
+                cfg.read(Path(install_dir) / folder / "game.cfg", encoding="utf-8-sig")
+                mode = cfg.get("General", "WindowMode", fallback=None)
+            except (configparser.Error, UnicodeError):
+                continue
+            if mode is not None:
+                if mode == "0":
+                    return "检测到全屏，浮窗可能不可见。进游戏按 Esc → 视频 → 窗口模式 → 无边框 → 确定。"
+                break
+    return ""

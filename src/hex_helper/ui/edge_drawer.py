@@ -3144,6 +3144,10 @@ class EdgeBuildDrawer(QWidget):
             aligned_x = max(geo.left(), min(geo.right() - self.COLLAPSED_W + 1, prev_right - self.COLLAPSED_W))
             self._custom_pos = QPoint(aligned_x, self.y())
 
+    def set_clean_mode(self, enabled: bool) -> None:
+        self._clean_mode = enabled
+        self.setWindowOpacity((0.91 if self._expanded else 0.74) if enabled else 1.0)
+
     def set_expanded(self, expanded: bool) -> None:
         was_visible = self.isVisible()
         was_expanded = self._expanded
@@ -3156,6 +3160,7 @@ class EdgeBuildDrawer(QWidget):
         if not target_exp and self._brief_auto_collapse_timer.isActive():
             self._brief_auto_collapse_timer.stop()
         self._expanded = target_exp
+        self.set_clean_mode(getattr(self, "_clean_mode", False))
         if target_exp:
             # Wrap with updates disabled and resize BEFORE showing panel so ScrollOverflowTracker
             # never sees a 1-frame 188px transient squeeze.

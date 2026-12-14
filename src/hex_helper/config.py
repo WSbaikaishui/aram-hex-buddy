@@ -304,6 +304,8 @@ class AppConfig:
     combo_drawer_size: list[int] | None = None
     combo_drawer_scale: float | None = None
     combo_overlay_enabled: bool = True
+    clean_overlay_mode: bool = True
+    picker_recognition_enabled: bool = True
     combo_auto_popup_on_picker: bool = False
     allow_screen_recording_overlays: bool = False
     drawer_show_build_recs: bool = True
@@ -466,6 +468,8 @@ class AppConfig:
             "combo_drawer_size",
             "combo_drawer_scale",
             "combo_overlay_enabled",
+            "clean_overlay_mode",
+            "picker_recognition_enabled",
             "combo_auto_popup_on_picker",
             "allow_screen_recording_overlays",
             "drawer_show_build_recs",
@@ -482,7 +486,9 @@ class AppConfig:
                 setattr(cfg, key, raw[key])
 
         cfg.combo_overlay_enabled = bool(cfg.combo_overlay_enabled)
-        cfg.combo_auto_popup_on_picker = bool(cfg.combo_auto_popup_on_picker)
+        cfg.clean_overlay_mode = bool(cfg.clean_overlay_mode) and not cfg.combo_auto_popup_on_picker
+        cfg.picker_recognition_enabled = bool(cfg.picker_recognition_enabled)
+        cfg.combo_auto_popup_on_picker = not cfg.clean_overlay_mode
         cfg.allow_screen_recording_overlays = bool(cfg.allow_screen_recording_overlays)
         cfg.drawer_show_build_recs = bool(cfg.drawer_show_build_recs)
         band_mode = str(cfg.data_band_mode or "all").strip().lower()

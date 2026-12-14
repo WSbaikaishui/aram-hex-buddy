@@ -33,7 +33,10 @@ from hex_helper.bridge.protocol import (
 )
 from hex_helper.cloud.client import CloudAdviseStats, CloudCoachError, CloudCoachWorker, CloudGatewayClient
 from hex_helper.cloud.session_store import DpapiSessionStore
-from hex_helper.cloud.updater import UpdateInfo, check_for_update, launch_update_installer, parse_update_info
+from hex_helper.cloud.updater import (
+    RELEASES, UpdateInfo, check_for_update, check_personal_update,
+    launch_staged_update, launch_update_installer, parse_update_info,
+)
 from hex_helper.config import (
     DATA_BAND_MODES,
     AppConfig,
@@ -1444,6 +1447,7 @@ class HexHelperController:
         self._startup_update_timer: QTimer | None = None
         self._update_prompt_open: bool = False
         self._milestone_gift_dialog_open: bool = False
+        self._personal_stage: Path | None = None
         self._update_check_in_flight: bool = False
         self._update_check_manual_pending: bool = False
 
@@ -1682,6 +1686,8 @@ class HexHelperController:
             initial_scale=self.cfg.drawer_scale,
             y_ratio=self.cfg.drawer_y_ratio,
         )
+        self.edge_drawer.set_clean_mode(self.cfg.clean_overlay_mode)
+        self.augment_overlay.clean_mode = self.cfg.clean_overlay_mode
         self.lookup_window = LookupWindow(
             cfg=self.cfg,
             on_save_settings=self._on_save_settings,
@@ -1783,11 +1789,11 @@ class HexHelperController:
             self._wallet_heartbeat_timer.timeout.connect(self._poll_cloud_wallet_async)
             self._wallet_heartbeat_timer.start()
 
-            self._startup_update_timer = QTimer()
-            self._startup_update_timer.setSingleShot(True)
-            self._startup_update_timer.setInterval(3000)
-            self._startup_update_timer.timeout.connect(self._check_updates_on_startup)
-            self._startup_update_timer.start()
+        self._startup_update_timer = QTimer()
+        self._startup_update_timer.setSingleShot(True)
+        self._startup_update_timer.setInterval(3000)
+        self._startup_update_timer.timeout.connect(self._check_updates_on_startup)
+        self._startup_update_timer.start()
 
         if self._devlab_active and not self._commercial:
             self._devlab_badge_timer = QTimer()
@@ -2518,6 +2524,9 @@ class HexHelperController:
         self.tray.setToolTip(tooltip)
         menu = QMenu()
         self._tray_menu = menu
+        if not self._commercial:
+            self._tray_upgrade = menu.addAction("检查更新 / 一键升级")
+            self._tray_upgrade.triggered.connect(self._on_check_update_clicked)
         self._tray_devlab_menu: QMenu | None = None
 
         def _tray_wrap(action_name: str, fn: Callable[[], None]) -> Callable[[], None]:
@@ -3181,6 +3190,8 @@ class HexHelperController:
         cfg.client_locale = normalize_client_locale(getattr(cfg, "client_locale", "zh_cn"))
         locale_changed = cfg.client_locale != prev_locale
         self.cfg = cfg
+        self.edge_drawer.set_clean_mode(cfg.clean_overlay_mode)
+        self.augment_overlay.clean_mode = cfg.clean_overlay_mode
         self._applied_data_band_mode = cfg.data_band_mode
         self._applied_client_locale = cfg.client_locale
         save_config(cfg)
@@ -4606,14 +4617,85 @@ class HexHelperController:
             return Path(sys.executable).resolve().parent
         return self.data_dir / "app_install"
 
+    def _personal_notice(self, message: str) -> None:
+        self.lookup_window.set_update_status(message)
+        self._tray_upgrade.setText(message)
+
+    def _release_fallback(self, reason: str) -> None:
+        from PySide6.QtWidgets import QMessageBox
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        box = QMessageBox(self._modal_dialog_parent())
+        box.setWindowTitle("亲友版升级")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(reason)
+        release = box.addButton("打开 GitHub 发布页", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == release:
+            QDesktopServices.openUrl(QUrl(RELEASES + "/latest"))
+
+    def _update_blocked(self, phase: str) -> bool:
+        if self.sm.state != GameState.IDLE or phase in {
+            "ChampSelect", "GameStart", "InProgress", "Reconnect", "ReadyCheck", "WaitingForStats",
+        }:
+            return True
+        # Both locators can match the English lobby title. Distinguish by HWND.
+        game = find_game_window()
+        lobby = find_lcu_window()
+        if phase == "Disconnected":
+            return bool(game or lobby)
+        return bool(game and (not lobby or game.hwnd != lobby.hwnd))
+
+    def _try_personal_restart(self) -> None:
+        if self._stop_event.is_set() or self._personal_stage is None:
+            return
+        if self._update_blocked(self._last_lcu_phase):
+            self._personal_notice("本局结束后自动升级并重启")
+            QTimer.singleShot(3000, self._try_personal_restart)
+            return
+
+        def check_phase() -> None:
+            try:
+                with self._get_lcu_lock():
+                    phase, _ = self.lcu.poll()
+            except Exception:
+                phase = "Unknown"
+            self.ui_invoker.invoke.emit(lambda: self._finish_personal_restart(phase))
+
+        threading.Thread(target=check_phase, daemon=True, name="HexUpdateGuard").start()
+
+    def _finish_personal_restart(self, phase: str) -> None:
+        if self._stop_event.is_set() or self._personal_stage is None:
+            return
+        if phase == "Unknown" or self._update_blocked(phase) or self._update_blocked(self._last_lcu_phase):
+            self._personal_notice("等待选人或对局结束后升级")
+            QTimer.singleShot(3000, self._try_personal_restart)
+            return
+        stage, self._personal_stage = self._personal_stage, None
+        try:
+            launch_staged_update(stage, self._resolve_app_dir(), os.getpid(), personal=True)
+        except Exception as exc:
+            self._personal_notice("升级失败 · 点击重试")
+            self._release_fallback(f"无法启动升级程序：{exc}")
+            return
+        self.shutdown()
+
     def _check_updates_on_startup(self) -> None:
-        if not self._commercial or self._stop_event.is_set():
+        if self._stop_event.is_set() or (not self._commercial and not getattr(sys, "frozen", False)):
             return
         self._run_update_check(silent=True)
 
     def _on_check_update_clicked(self) -> None:
         if not self._commercial:
-            return
+            if self._personal_stage is not None:
+                return
+            if not getattr(sys, "frozen", False):
+                self._release_fallback("当前从源码运行，请通过 Git 更新源码，或前往发布页下载亲友版。")
+                return
+            if self._pending_update_info:
+                self._prompt_update_dialog(self._pending_update_info)
+                return
         self.lookup_window.set_update_status("⏳ 正在检查版本更新...")
         self._run_update_check(silent=False)
 
@@ -4625,7 +4707,7 @@ class HexHelperController:
                 self._update_check_manual_pending = True
             return
         base_url = self.cfg.resolved_cloud_api_base()
-        if not base_url:
+        if self._commercial and not base_url:
             if not silent:
                 self.lookup_window.set_update_status("暂未配置云端更新服务地址", is_error=True)
             return
@@ -4636,7 +4718,7 @@ class HexHelperController:
 
         def worker() -> None:
             try:
-                info = self._fetch_update_info_sync()
+                info = self._fetch_update_info_sync() if self._commercial else check_personal_update(APP_VERSION)
                 self.ui_invoker.invoke.emit(
                     lambda i=info, s=silent, gs=g_seq: self._on_update_check_result(i, silent=s, gate_seq=gs)
                 )
@@ -4663,6 +4745,15 @@ class HexHelperController:
             if not eff_silent:
                 self.lookup_window.set_update_status("暂未配置云端更新服务地址", is_error=True)
             return
+        if info.personal:
+            self._pending_update_info = info if info.update_available else None
+            if info.update_available:
+                self._personal_notice(f"发现新版本 v{info.latest_version} · 一键升级")
+                if not eff_silent:
+                    self._prompt_update_dialog(info)
+            elif not eff_silent:
+                self._personal_notice("已是最新版 · 再次检查")
+            return
         svc_lock = {"locked": info.service_locked, "reason": info.service_lock_reason}
         self._apply_service_lock_and_update(
             svc_lock,
@@ -4681,6 +4772,8 @@ class HexHelperController:
             logger.debug("Startup update check skipped: %s", err)
             return
         self.lookup_window.set_update_status(f"检查更新失败：{err}", is_error=True)
+        if not self._commercial:
+            self._release_fallback(err)
 
     def _prompt_update_dialog(self, info: UpdateInfo) -> None:
         if self._stop_event.is_set() or self._update_prompt_open:
@@ -4691,20 +4784,35 @@ class HexHelperController:
         try:
             from hex_helper.ui.account_dialogs import UpdatePromptDialog
 
+            if info.personal:
+                import tempfile
+                try:
+                    with tempfile.NamedTemporaryFile(dir=self._resolve_app_dir()):
+                        pass
+                except OSError:
+                    self._release_fallback("程序所在文件夹没有写入权限，请从发布页下载安装包。")
+                    return
             dlg = UpdatePromptDialog(
                 info,
                 self.cfg.resolved_cloud_api_base(),
                 self.data_dir / "updates",
                 parent=self._modal_dialog_parent(),
             )
-            if not self._is_in_active_match() and hasattr(dlg, "schedule_auto_download"):
+            if not info.personal and not self._is_in_active_match() and hasattr(dlg, "schedule_auto_download"):
                 dlg.schedule_auto_download()
+            if info.personal and self._update_blocked(self._last_lcu_phase):
+                dlg.download_btn.setText("本局结束后升级并重启")
+                dlg.download_btn.setMinimumWidth(188)
             result = dlg.exec()
             artifact = dlg.downloaded_artifact_path
         finally:
             self._update_prompt_open = False
 
         if result == QDialog.DialogCode.Accepted and artifact is not None:
+            if info.personal:
+                self._personal_stage = artifact
+                self._try_personal_restart()
+                return
             try:
                 launch_update_installer(artifact, self._resolve_app_dir(), os.getpid())
                 self.shutdown()
@@ -9559,6 +9667,7 @@ class HexHelperController:
             suppressed_visual_augments=active_supp_augs,
             devlab_active=bool(getattr(self, "_devlab_active", False)),
             devlab_roi_snapshots=bool(getattr(self._devlab, "enable_roi_snapshots", False)),
+            picker_enabled=getattr(cfg, "picker_recognition_enabled", True),
             card_band_roi=getattr(cfg, "card_band_roi", None),
             title_band_roi=getattr(cfg, "title_band_roi", None),
             cursor_pos=None,
@@ -10011,7 +10120,9 @@ class HexHelperController:
 
         excl = list(exclude_rects) if exclude_rects is not None else self._get_all_overlay_exclude_rects()
         t_det0 = time.perf_counter()
-        if devlab_on:
+        if not getattr(self.cfg, "picker_recognition_enabled", True):
+            res = PickerDetectionResult(False, False, False, ())
+        elif devlab_on:
             try:
                 res = self.detector.process_frame(
                     cap.frame_bgr,
@@ -10589,8 +10700,7 @@ class HexHelperController:
                 if self.augment_overlay.isVisible():
                     self._mark_overlay_close("augment_badges", "hidden_or_locked")
                     self.augment_overlay.hide()
-                if self.combo_overlay.mode == "picker":
-                    self.combo_overlay.exit_picker_mode()
+                self.combo_overlay.exit_picker_mode()
         elif eff.is_bonus_event_offer and res.cards:
             if not self._overlays_hidden_by_user and not self._is_full_locked():
                 self._render_augment_badges(res.cards, game_rect)
@@ -11322,9 +11432,11 @@ class HexHelperController:
             and not self._combo_hidden_by_user
             and not self._overlays_hidden_by_user
             and not self._is_full_locked()
-            and (self.cfg.combo_auto_popup_on_picker or self.combo_overlay.is_expanded)
+            and (self.combo_overlay.isVisible() or self.cfg.combo_auto_popup_on_picker or not self.cfg.clean_overlay_mode)
         ):
-            self.combo_overlay.enter_picker_mode(verdict)
+            self.combo_overlay.enter_picker_mode(
+                verdict, auto_expand=not self.cfg.clean_overlay_mode or self.cfg.combo_auto_popup_on_picker
+            )
             if not self.combo_overlay.isVisible():
                 self._mark_overlay_open("combo_overlay", "auto_picker")
                 self.combo_overlay.show_overlay()
@@ -12746,6 +12858,10 @@ class HexHelperController:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        if getattr(self, "_personal_stage", None) is not None:
+            import shutil
+            shutil.rmtree(self._personal_stage, ignore_errors=True)
+            self._personal_stage = None
         if hasattr(self, "_snowball_stop_event"):
             self._snowball_stop_event.set()
         self._heartbeat_timer.stop()
