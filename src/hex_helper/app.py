@@ -139,6 +139,7 @@ from hex_helper.ui.augment_overlay import AugmentBadgeRenderItem, AugmentBadgesO
 from hex_helper.ui.calibration_ui import CalibrationOverlay
 from hex_helper.ui.champ_select_ui import ChampSelectOverlay
 from hex_helper.ui.edge_drawer import EdgeBuildDrawer
+from hex_helper.ui.external_rating_panel import InGameRatingOverlay, shutdown_shared_rating_profile
 from hex_helper.ui.feedback_dialog import FeedbackDialog
 from hex_helper.ui.hotkey_settings import HotkeySettingsDialog, format_hotkeys_summary
 from hex_helper.ui.lookup_window import LookupWindow
@@ -991,6 +992,11 @@ class _ThreadSafeLcuProxy:
             fn = getattr(self._target, "get_current_summoner", None)
             return fn() if callable(fn) else None
 
+    def get_current_summoner_display_name(self) -> str:
+        with self._lock:
+            fn = getattr(self._target, "get_current_summoner_display_name", None)
+            return str(fn() or "") if callable(fn) else ""
+
     def get_ranked_stats(self, puuid: str) -> dict[str, Any] | None:
         with self._lock:
             return self._target.get_ranked_stats(puuid)
@@ -1307,6 +1313,8 @@ class HexHelperController:
                 base_url=mirror_base,
             )
         else:
+            from hex_helper.data.aram_balance import load_balance
+            load_balance(self.data_dir / "cache")
             self.static_assets = StaticAssetsManager(self.data_dir / "cache", proxy_url=self.cfg.proxy_url)
             self.syncer = AramHexSyncer(self.data_dir / "cache", proxy_url=self.cfg.proxy_url)
         self.cfg.client_locale = normalize_client_locale(getattr(self.cfg, "client_locale", "zh_cn"))
@@ -1444,6 +1452,7 @@ class HexHelperController:
         self._wallet_heartbeat_timer: QTimer | None = None
         self._wallet_retry_timer: QTimer | None = None
         self._wallet_retry_backoff_s: int = 8
+        self._asset_sync_lock = threading.Lock()
         self._startup_update_timer: QTimer | None = None
         self._update_prompt_open: bool = False
         self._milestone_gift_dialog_open: bool = False
@@ -1677,6 +1686,7 @@ class HexHelperController:
             on_toggle_screen_recording=self._on_toggle_screen_recording,
             on_toggle_build_recs=self._on_toggle_drawer_build_recs,
             on_request_restore_game_focus=self._restore_game_focus,
+            on_open_rating_overlay=self._open_in_game_rating_overlay,
             show_build_recs=bool(getattr(self.cfg, "drawer_show_build_recs", True)),
             dock_position=str(getattr(self.cfg, "drawer_dock_position", "top") or "top"),
             pill_click_through=bool(getattr(self.cfg, "edge_pill_click_through", True)),
@@ -1688,10 +1698,17 @@ class HexHelperController:
         )
         self.edge_drawer.set_clean_mode(self.cfg.clean_overlay_mode)
         self.augment_overlay.clean_mode = self.cfg.clean_overlay_mode
+        self.rating_overlay = InGameRatingOverlay(
+            initial_provider=getattr(self.cfg, "rating_lookup_provider", "aramhex"),
+            initial_riot_id=getattr(self.cfg, "last_rating_lookup_id", ""),
+            on_prefs_changed=self._on_in_game_rating_prefs_changed,
+            on_request_restore_game_focus=self._restore_game_focus,
+        )
         self.lookup_window = LookupWindow(
             cfg=self.cfg,
             on_save_settings=self._on_save_settings,
             on_sync_now=self.start_async_sync,
+            on_refresh_assets=self._refresh_assets,
             on_open_calibration=self.open_calibrator,
             on_test_coach=lambda: self.trigger_coach_request("manual_f6"),
             on_test_gemini=self._on_test_gemini_connection,
@@ -1767,10 +1784,12 @@ class HexHelperController:
             self._sync_cloud_pricing_async()
 
         # Start async incremental data sync
+        self._stop_event = threading.Event()
         self.start_async_sync()
+        if not self._commercial:
+            self._refresh_assets(manual=False)
 
         # Off-thread telemetry worker (prevents 127.0.0.1:2999 / LCU polling from EVER blocking Qt GUI thread!)
-        self._stop_event = threading.Event()
         self._telemetry_thread = threading.Thread(
             target=self._telemetry_worker_loop, name="HexTelemetryWorker", daemon=True
         )
@@ -1907,7 +1926,7 @@ class HexHelperController:
 
     def _sync_screen_recording_overlays(self, allowed: bool) -> None:
         val = bool(allowed)
-        for ov_attr in ("champ_overlay", "augment_overlay", "combo_overlay", "edge_drawer"):
+        for ov_attr in ("champ_overlay", "augment_overlay", "combo_overlay", "edge_drawer", "rating_overlay"):
             ov = getattr(self, ov_attr, None)
             if ov is None:
                 continue
@@ -3032,6 +3051,8 @@ class HexHelperController:
             self.augment_overlay.hide()
             self.edge_drawer.hide()
             self.combo_overlay.hide()
+            if getattr(self, "rating_overlay", None) is not None:
+                self.rating_overlay.hide()
         else:
             self._champ_closed_by_user_in_session = False
             self._drawer_hidden_by_user = False
@@ -3110,6 +3131,48 @@ class HexHelperController:
                 logger.debug("AugmentIconMatcher preheat skipped: %s", exc)
 
         threading.Thread(target=_worker, name="HexAugIconPreheat", daemon=True).start()
+
+    def _refresh_assets(self, *, manual: bool = True) -> None:
+        if self._commercial or self._stop_event.is_set():
+            return
+        if not self._asset_sync_lock.acquire(blocking=False):
+            if manual:
+                self.lookup_window.asset_status.setText("正在同步资源，请稍候")
+            return
+        if manual:
+            self.lookup_window.asset_status.setText("正在检查平衡表与图标…")
+
+        def worker():
+            from hex_helper.data.aram_balance import sync_balance
+            message = "资源同步失败，保留本地缓存"
+            try:
+                changed = sync_balance(self.data_dir / "cache", self.cfg.proxy_url)
+                count, failed = self.static_assets.refresh_cached_icons(
+                    limit=10000 if manual else 16,
+                    stopped=lambda: self._stop_event.is_set() or self.sm.state != GameState.IDLE,
+                )
+                status = "平衡表已更新" if changed else "沿用本地平衡表"
+                message = f"{status} · 刷新 {count} 个图标，失败 {failed} 个"
+                if self.sm.state != GameState.IDLE:
+                    message += " · 局内暂停图片更新"
+            except Exception:
+                logger.exception("Asset sync failed")
+            finally:
+                self._asset_sync_lock.release()
+
+            def done():
+                if self._stop_event.is_set():
+                    return
+                self.lookup_window.asset_status.setText(message)
+                self.lookup_window._icon_cache.clear()
+                self.lookup_window._refresh_current_item_icons()
+                if self._vision_worker is not None:
+                    self._vision_worker.enqueue_command("reload_icons")
+
+            if not self._stop_event.is_set():
+                self.ui_invoker.invoke.emit(done)
+
+        threading.Thread(target=worker, name="HexResourceSync", daemon=True).start()
 
     def start_async_sync(self) -> None:
         def worker() -> None:
@@ -5876,10 +5939,19 @@ class HexHelperController:
 
     def _telemetry_worker_loop(self) -> None:
         """Background daemon polling LCU and 127.0.0.1:2999 with ZERO Qt GUI main-thread blocking."""
+        from hex_helper.game.companion_actions import CompanionActions
+        actions = CompanionActions()
+
+        def notify_action(message: str) -> None:
+            logger.info("Companion: %s", message)
+            self.ui_invoker.invoke.emit(lambda: self.tray.showMessage("HexHelper", message))
+
         lcu_fallback_started_mono: float = 0.0
         live_2999_seen_for_match: bool = False
         fallback_logged: bool = False
         last_degraded_enemy_count: int = -1
+        last_detected_riot_id: str = ""
+        last_riot_id_probe_mono: float = 0.0
 
         def _resolve_hero_names(cid_str: str) -> tuple[str, str]:
             hero = self.store.get_hero(cid_str)
@@ -5891,6 +5963,10 @@ class HexHelperController:
         while not self._stop_event.is_set():
             try:
                 if not self.store.is_loaded:
+                    if not self._commercial and self.cfg.auto_accept_enabled:
+                        with self._get_lcu_lock():
+                            phase, cs = self.lcu.poll()
+                            actions.tick(phase, cs, self.cfg, self.lcu, self.store, notify_action)
                     self._stop_event.wait(0.5)
                     continue
 
@@ -5906,6 +5982,27 @@ class HexHelperController:
 
                 with self._get_lcu_lock():
                     phase, cs = self.lcu.poll()
+                    if phase:
+                        now_rid_mono = time.monotonic()
+                        probe_interval = 60.0 if last_detected_riot_id else 8.0
+                        if (now_rid_mono - last_riot_id_probe_mono) >= probe_interval:
+                            last_riot_id_probe_mono = now_rid_mono
+                            get_disp = getattr(self.lcu, "get_current_summoner_display_name", None)
+                            if callable(get_disp):
+                                try:
+                                    cur_rid = str(get_disp() or "").strip()
+                                except Exception:
+                                    cur_rid = ""
+                                if cur_rid and "#" in cur_rid and cur_rid != last_detected_riot_id:
+                                    last_detected_riot_id = cur_rid
+                                    self.ui_invoker.invoke.emit(
+                                        lambda rid=cur_rid: self._apply_current_riot_id(rid)
+                                    )
+                    if not self._commercial:
+                        try:
+                            actions.tick(phase, cs, self.cfg, self.lcu, self.store, notify_action)
+                        except Exception:
+                            logger.exception("Optional queue/shop action skipped")
 
                 if phase != "InProgress":
                     lcu_fallback_started_mono = 0.0
@@ -8261,6 +8358,11 @@ class HexHelperController:
                     drawer = getattr(self, "edge_drawer", None)
                     if drawer is not None and hasattr(drawer, "set_lobby_scout"):
                         drawer.set_lobby_scout(snap, game_time_s=0.0)
+                    self._sync_rating_overlay_teams(snap)
+                    self._maybe_auto_show_in_game_rating(
+                        phase_hint="读条界面 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
+                        game_time_s=0.0,
+                    )
                 else:
                     lw_inner = getattr(self, "lookup_window", None)
                     if lw_inner is not None and hasattr(lw_inner, "set_lobby_scout_loading"):
@@ -8289,6 +8391,12 @@ class HexHelperController:
         self._register_scout_session_puuids(snap)
         game_time_s = float(self._last_live.game_time or 0.0) if self._last_live else 0.0
         self.edge_drawer.set_lobby_scout(snap, game_time_s=game_time_s)
+        self._sync_rating_overlay_teams(snap)
+        if game_time_s < 45.0:
+            self._maybe_auto_show_in_game_rating(
+                phase_hint="开局泉水 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
+                game_time_s=game_time_s,
+            )
         lw = getattr(self, "lookup_window", None)
         if lw is not None and hasattr(lw, "set_lobby_scout"):
             lw.set_lobby_scout(snap, source="live")
@@ -8357,7 +8465,16 @@ class HexHelperController:
             snap: LobbyScoutSnapshot | None = None
             source = "empty"
             err = ""
+            detected_rid = ""
             try:
+                get_disp = getattr(lcu_handle, "get_current_summoner_display_name", None)
+                if callable(get_disp):
+                    try:
+                        cand_rid = str(get_disp() or "").strip()
+                        if "#" in cand_rid:
+                            detected_rid = cand_rid
+                    except Exception:
+                        pass
                 snap, source = scout_active_or_last_match_readonly(
                     lcu_handle,
                     self.store,
@@ -8382,6 +8499,8 @@ class HexHelperController:
                 self._manual_scout_in_flight = False
                 if self._stop_event.is_set():
                     return
+                if detected_rid:
+                    self._apply_current_riot_id(detected_rid)
                 self._register_scout_session_puuids(snap)
                 lw = getattr(self, "lookup_window", None)
                 if lw is not None and hasattr(lw, "set_lobby_scout"):
@@ -8396,6 +8515,83 @@ class HexHelperController:
             name="HexManualLobbyScout",
             daemon=True,
         ).start()
+
+    def _apply_current_riot_id(self, riot_id: str) -> None:
+        """Push locally detected LCU Riot ID (GameName#TagLine) to embedded rating views."""
+        clean = str(riot_id or "").strip().replace("＃", "#")
+        if not clean or "#" not in clean:
+            return
+        self._match_last_player_name = clean
+        lw = getattr(self, "lookup_window", None)
+        if lw is not None and hasattr(lw, "set_current_riot_id"):
+            lw.set_current_riot_id(clean)
+        rov = getattr(self, "rating_overlay", None)
+        if rov is not None and hasattr(rov, "set_current_riot_id"):
+            rov.set_current_riot_id(clean)
+
+    def _on_in_game_rating_prefs_changed(self, provider: str, riot_id: str) -> None:
+        self.cfg.rating_lookup_provider = provider
+        if riot_id:
+            self.cfg.last_rating_lookup_id = riot_id
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        lw = getattr(self, "lookup_window", None)
+        if lw is not None and getattr(lw, "rating_web_panel", None) is not None:
+            lw.rating_web_panel.set_provider(provider, load_now=False, emit_prefs=False)
+
+    def _sync_rating_overlay_teams(self, snap: LobbyScoutSnapshot | None) -> None:
+        rov = getattr(self, "rating_overlay", None)
+        if rov is None:
+            return
+        ally_chips: list[tuple[str, str]] = []
+        enemy_chips: list[tuple[str, str]] = []
+        if snap is not None:
+            for dst, cards in ((ally_chips, snap.my_team), (enemy_chips, snap.enemy_team)):
+                for p_card in cards:
+                    rid = str(getattr(p_card, "riot_id", "") or "").strip()
+                    if not rid and "#" in str(p_card.summoner_name or ""):
+                        rid = str(p_card.summoner_name).strip()
+                    if rid:
+                        c_name = (
+                            self.store.display_hero_name(p_card.champion_id, p_card.champion_name)
+                            if (self.store is not None and p_card.champion_id)
+                            else (p_card.champion_name or "")
+                        )
+                        short_name = rid.split("#", 1)[0]
+                        lbl = f"{c_name}·{short_name}" if c_name else short_name
+                        dst.append((lbl, rid))
+        rov.sync_lobby_teams(ally_chips, enemy_chips)
+
+    def _maybe_auto_show_in_game_rating(self, *, phase_hint: str = "", game_time_s: float = 0.0) -> None:
+        rov = getattr(self, "rating_overlay", None)
+        if rov is None or self._overlays_hidden_by_user:
+            return
+        if not bool(getattr(self.cfg, "auto_show_rating_on_game_start", True)):
+            return
+        if rov.dismissed_for_match or rov.shown_for_match or float(game_time_s or 0.0) >= 45.0:
+            return
+        game_rect = find_game_window()
+        if game_rect is not None:
+            game_scr = screen_for_physical_rect((game_rect.left, game_rect.top, game_rect.width, game_rect.height))
+            if game_scr is not None:
+                rov.set_target_screen(game_scr)
+        rov.show_for_game(auto_popup=True, phase_hint=phase_hint)
+
+    def _open_in_game_rating_overlay(self, riot_id: str = "") -> None:
+        """Open (or switch target player on) the topmost in-game embedded hidden MMR overlay."""
+        rov = getattr(self, "rating_overlay", None)
+        if rov is None:
+            return
+        if self._lobby_scout is not None:
+            self._sync_rating_overlay_teams(self._lobby_scout)
+        game_rect = find_game_window()
+        if game_rect is not None:
+            game_scr = screen_for_physical_rect((game_rect.left, game_rect.top, game_rect.width, game_rect.height))
+            if game_scr is not None:
+                rov.set_target_screen(game_scr)
+        rov.show_for_game(riot_id=str(riot_id or "").strip(), auto_popup=False)
 
     def _on_toggle_snowball_crawl(self) -> None:
         """Start or stop low-rate relation-first buddy lookup & safe puzzle crawl (429 circuit breaker)."""
@@ -9051,7 +9247,10 @@ class HexHelperController:
             if game_scr is not None:
                 self.edge_drawer.set_target_screen(game_scr)
                 self.combo_overlay.set_target_screen(game_scr)
+                if getattr(self, "rating_overlay", None) is not None:
+                    self.rating_overlay.set_target_screen(game_scr)
         game_fg = True if game_rect is None else self._is_game_or_overlay_foreground(game_rect.hwnd)
+        cur_game_t = float(live_snap.game_time or 0.0)
         if not self._overlays_hidden_by_user and game_fg:
             drawer_hidden = bool(getattr(self, "_drawer_hidden_by_user", False))
             if not drawer_hidden:
@@ -9063,6 +9262,13 @@ class HexHelperController:
                 if not self.edge_drawer.isVisible():
                     self._mark_overlay_open("edge_drawer", "auto_match_start")
                     self.edge_drawer.show_overlay()
+            if cur_game_t < 45.0:
+                self._maybe_auto_show_in_game_rating(
+                    phase_hint="开局泉水 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
+                    game_time_s=cur_game_t,
+                )
+            elif getattr(self, "rating_overlay", None) is not None:
+                self.rating_overlay.maybe_auto_hide_for_combat(cur_game_t)
             if (
                 self.cfg.combo_overlay_enabled
                 and not self._combo_hidden_by_user
@@ -9082,6 +9288,8 @@ class HexHelperController:
             if self.combo_overlay.isVisible() and not text_input_active:
                 self._mark_overlay_close("combo_overlay", "game_unfocused")
                 self.combo_overlay.hide()
+            if getattr(self, "rating_overlay", None) is not None and self.rating_overlay.isVisible():
+                self.rating_overlay.hide()
 
         if eff.death_detected and not eff.coach_trigger and eff.death_skip_reason:
             logger.info("Skipping death_enemy_build_changed: %s", eff.death_skip_reason)
@@ -9476,6 +9684,8 @@ class HexHelperController:
                 self._loading_scout_key = ""
                 self._loading_scout_retries = 0
                 self._pregame_lobby_scout = None
+                if getattr(self, "rating_overlay", None) is not None:
+                    self.rating_overlay.reset_for_new_match()
             if phase in ("EndOfGame", "PreEndOfGame", "Lobby", "None") and self._auto_switched_first_prismatic:
                 self._restore_configured_dataset_mode()
             if phase in ("GameStart", "InProgress", "Reconnect"):
@@ -9511,6 +9721,8 @@ class HexHelperController:
                 if self.combo_overlay.isVisible():
                     self._mark_overlay_close("combo_overlay", "champ_select_enter")
                     self.combo_overlay.hide()
+                if getattr(self, "rating_overlay", None) is not None:
+                    self.rating_overlay.reset_for_new_match()
             last_fin_gid = int(getattr(self, "_last_finished_game_id", 0) or 0)
             cs_gid_val = int(getattr(cs, "game_id", 0) or 0)
             if cs_gid_val > 0 and cs_gid_val == last_fin_gid:
@@ -12954,12 +13166,13 @@ class HexHelperController:
             except Exception:
                 pass
             self._active_recap_dialog = None
-        for attr in ("edge_drawer", "combo_overlay", "champ_overlay", "augment_overlay", "lookup_window"):
+        for attr in ("edge_drawer", "combo_overlay", "champ_overlay", "augment_overlay", "rating_overlay", "lookup_window"):
             w = getattr(self, attr, None)
             if w is not None:
                 try:
                     w.close()
                 except Exception:
                     pass
+        shutdown_shared_rating_profile()
         self.tray.hide()
         self.qt_app.quit()

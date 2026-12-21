@@ -15,7 +15,7 @@
 
 # HexHelper · 海克斯大乱斗小助手
 
-**为《英雄联盟》海克斯大乱斗打造的纯只读 Windows 桌面悬浮窗助手**
+**为《英雄联盟》海克斯大乱斗打造的默认只读的 Windows 桌面悬浮窗助手**
 
 [![Version](https://img.shields.io/badge/Version-v1.5.8-C89B3C?style=flat-square)](https://github.com/lanyard724/hex-helper/releases/latest)
 [![Patch](https://img.shields.io/badge/LOL%20CN-26.23-0AC8B9?style=flat-square)](https://priswebtool.site)
@@ -78,7 +78,7 @@
 
 ## 跟 OBS 录屏一样安全
 
-- **不改文件、不碰游戏内存**：仅通过 Riot 官方公开的本地只读接口与屏幕画面识别工作，不注入进程，不代你操作鼠标键盘。
+- **默认只读**。亲友版可单独开启自动接受匹配和生成商店装备组，前者通过 LCU 确认匹配，后者写入英雄装备方案。不注入游戏进程。启用前请确认所在服务器规则，详见 [使用指南](USAGE_GUIDE.md)。
 - **不用管理员权限、零拖帧设计**：不装任何底层驱动；`v1.3.5` 起全悬浮窗采用紧凑包围盒（面积缩减 93%）、零 60fps 透明层刷屏与 DXGI 硬件采帧断线自愈，无边框窗口下叠窗不抢焦点、不掉 1% Low 帧率。
 
 ---

@@ -37,6 +37,7 @@ from hex_helper.vision.detector import AugmentPickerDetector, DetectedCard, Pick
 from hex_helper.vision.item_icon_matcher import ItemIconMatcher
 from hex_helper.vision.matcher import AugmentMatcher
 from hex_helper.vision.ocr_winrt import WinRtOcrEngine
+from hex_helper.vision.hybrid_ocr import HybridOCR
 from hex_helper.vision.transmute import TransmuteRevealWatcher, get_cursor_pos
 
 logger = logging.getLogger(__name__)
@@ -370,7 +371,7 @@ class HexVisionWorker:
         if self._ocr_engine is None and not self._ocr_init_attempted:
             self._ocr_init_attempted = True
             try:
-                self._ocr_engine = WinRtOcrEngine(self._language_tag)
+                self._ocr_engine = HybridOCR(WinRtOcrEngine, self._language_tag)
                 self._owns_ocr = True
             except Exception as exc:
                 logger.warning("HexVisionWorker WinRT OCR init unavailable: %s", exc)
@@ -902,7 +903,7 @@ class HexVisionWorker:
                 if self._owns_ocr:
                     self._ocr_init_attempted = True
                     try:
-                        self._ocr_engine = WinRtOcrEngine(self._language_tag)
+                        self._ocr_engine = HybridOCR(WinRtOcrEngine, self._language_tag)
                     except Exception as exc:
                         logger.warning("HexVisionWorker locale OCR switch (%s) failed: %s", self._language_tag, exc)
                         self._ocr_engine = None

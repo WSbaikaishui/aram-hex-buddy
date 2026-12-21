@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from hex_helper.config import format_display_patch
-from hex_helper.data.aram_balance import get_aram_balance, get_hero_ceiling_tag
+from hex_helper.data.aram_balance import balance_detail, get_aram_balance, get_hero_ceiling_tag
 from hex_helper.data.store import DataStore
 from hex_helper.game.models import ChampSelectState
 from hex_helper.scoring.team_comp import (
@@ -1163,6 +1163,7 @@ class ChampSelectOverlay(QWidget):
                         else ("#FCA5A5" if bal_sent == "nerf" else "#FDE68A")
                     )
                     b_lbl = QLabel(bal_txt)
+                    b_lbl.setToolTip(balance_detail(hid))
                     b_lbl.setStyleSheet(
                         f"border: none; background: transparent; color: {b_color}; font-size: 9px; font-weight: bold;"
                     )

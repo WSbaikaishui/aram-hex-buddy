@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QScrollBar,
+    QSpinBox,
     QSizeGrip,
     QSizePolicy,
     QStackedWidget,
@@ -87,6 +88,7 @@ from hex_helper.ui.account_dialogs import (
     resolve_community_qq_group,
 )
 from hex_helper.ui.data_band_status import resolve_lookup_band_hint
+from hex_helper.ui.external_rating_panel import EmbeddedRatingPanel
 from hex_helper.ui.legacy_telemetry_notice import (
     LEGACY_TELEMETRY_NOTICE_ID,
     LegacyTelemetryNoticeBar,
@@ -361,6 +363,7 @@ class LookupWindow(QWidget):
         on_export_elo_puzzle: Callable[[str], None] | None = None,
         *,
         devlab_active: bool = False,
+        on_refresh_assets: Callable[[], None] | None = None,
         on_devlab_badge_clicked: Callable[[], None] | None = None,
         on_search_settled: Callable[[int, int, str], None] | None = None,
         on_tab_changed: Callable[[int, str], None] | None = None,
@@ -375,6 +378,7 @@ class LookupWindow(QWidget):
         self._devlab_active = bool(devlab_active and not self._commercial)
         self._on_save_settings = on_save_settings
         self._on_sync_now = on_sync_now
+        self._on_refresh_assets = on_refresh_assets
         self._on_open_calibration = on_open_calibration
         self._on_test_coach = on_test_coach
         self._on_test_gemini = on_test_gemini
@@ -456,6 +460,10 @@ class LookupWindow(QWidget):
         self._lobby_scout_source: str = ""
         self._lobby_scout_loading: bool = False
         self._lobby_scout_error: str = ""
+        self._scout_submode: str = "web"  # "web" (embedded direct score) | "radar" (LCU 10-player)
+        self._current_riot_id: str = ""
+        self.rating_web_panel: EmbeddedRatingPanel | None = None
+        self.scout_subpages: QStackedWidget | None = None
         self._scout_icon_cache: dict[str, QPixmap] = {}
         self._fetching_scout_icons: set[str] = set()
 
@@ -2923,6 +2931,24 @@ class LookupWindow(QWidget):
         common.addWidget(self.screen_recording_chk, 1, 1)
         common.addLayout(rec_row, 2, 0)
         common.addLayout(locale_row, 2, 1)
+        if not self._commercial:
+            ready_row = QHBoxLayout()
+            self.accept_chk = QCheckBox("自动接受匹配（所有队列）")
+            self.accept_chk.setChecked(self._cfg.auto_accept_enabled)
+            self.accept_delay = QSpinBox()
+            self.accept_delay.setRange(0, 8)
+            self.accept_delay.setSuffix(" 秒后")
+            self.accept_delay.setValue(self._cfg.auto_accept_delay_s)
+            self.accept_delay.setEnabled(self.accept_chk.isChecked())
+            self.accept_chk.toggled.connect(self.accept_delay.setEnabled)
+            ready_row.addWidget(self.accept_chk)
+            ready_row.addWidget(self.accept_delay)
+            ready_row.addStretch()
+            common.addLayout(ready_row, 3, 0)
+            self.shop_chk = QCheckBox("选人时生成英雄商店装备组")
+            self.shop_chk.setChecked(self._cfg.shop_sets_enabled)
+            self.shop_chk.setToolTip("仅海克斯大乱斗。写入 Config/Champions/英雄/Recommended/HexHelper-Mayhem.json，关闭后保留已生成方案。")
+            common.addWidget(self.shop_chk, 3, 1)
         common.setColumnStretch(0, 1)
         common.setColumnStretch(1, 1)
         cl.addLayout(common)
@@ -2949,6 +2975,14 @@ class LookupWindow(QWidget):
         cl.addLayout(actions)
         lay.addWidget(common_card)
         fl.addLayout(save_row)
+        if not self._commercial:
+            asset_row = QHBoxLayout()
+            refresh = HextechActionButton("同步平衡表与图片", height=26)
+            refresh.clicked.connect(lambda: self._on_refresh_assets and self._on_refresh_assets())
+            self.asset_status = QLabel("独立同步，无需更新程序")
+            asset_row.addWidget(refresh)
+            asset_row.addWidget(self.asset_status, 1)
+            fl.addLayout(asset_row)
         lay.addWidget(form_card)
 
         diag_card = HextechInteractiveCard("#2DD4BF")
@@ -3005,6 +3039,59 @@ class LookupWindow(QWidget):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 8, 16, 8)
         lay.setSpacing(6)
+
+        # 0. Sub-view Mode Switch Bar (Embedded Full-Server Score vs Local 10-Player LCU Radar)
+        mode_bar = QFrame()
+        mode_bar.setStyleSheet(
+            "QFrame { background-color: rgba(15, 23, 42, 224); "
+            "border: 1px solid rgba(148, 163, 184, 38); border-radius: 9px; }"
+        )
+        mbl = QHBoxLayout(mode_bar)
+        mbl.setContentsMargins(10, 5, 10, 5)
+        mbl.setSpacing(8)
+
+        self.scout_mode_web_btn = QPushButton("全服隐藏分（内嵌直查）")
+        self.scout_mode_web_btn.setCheckable(True)
+        self.scout_mode_web_btn.setChecked(True)
+        self.scout_mode_web_btn.setFixedHeight(26)
+        self.scout_mode_web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scout_mode_web_btn.clicked.connect(lambda: self._switch_scout_submode("web"))
+        mbl.addWidget(self.scout_mode_web_btn)
+
+        self.scout_mode_radar_btn = QPushButton("本局 10 人雷达（LCU）")
+        self.scout_mode_radar_btn.setCheckable(True)
+        self.scout_mode_radar_btn.setChecked(False)
+        self.scout_mode_radar_btn.setFixedHeight(26)
+        self.scout_mode_radar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scout_mode_radar_btn.clicked.connect(lambda: self._switch_scout_submode("radar"))
+        mbl.addWidget(self.scout_mode_radar_btn)
+
+        mbl.addStretch(1)
+
+        self.scout_self_id_badge = QLabel("未连接游戏客户端（可手动输入 游戏名#编号）")
+        self.scout_self_id_badge.setStyleSheet(
+            "border: none; background: transparent; color: #94A3B8; font-size: 11px;"
+        )
+        mbl.addWidget(self.scout_self_id_badge)
+        lay.addWidget(mode_bar)
+
+        self.scout_subpages = QStackedWidget()
+        lay.addWidget(self.scout_subpages, 1)
+
+        # Subpage 0: Embedded Direct Hidden MMR Viewer (default active)
+        self.rating_web_panel = EmbeddedRatingPanel(
+            initial_provider=getattr(self._cfg, "rating_lookup_provider", "aramhex"),
+            initial_riot_id=getattr(self._cfg, "last_rating_lookup_id", ""),
+            on_prefs_changed=self._on_rating_lookup_prefs_changed,
+            parent=page,
+        )
+        self.scout_subpages.addWidget(self.rating_web_panel)
+
+        # Subpage 1: Existing Local 10-Player LCU Radar + Relation Puzzle
+        radar_page = QWidget()
+        radar_lay = QVBoxLayout(radar_page)
+        radar_lay.setContentsMargins(0, 0, 0, 0)
+        radar_lay.setSpacing(6)
 
         # 1. Top Summary & Refresh Banner
         summary_card = HextechInteractiveCard("#2DD4BF")
@@ -3071,7 +3158,7 @@ class LookupWindow(QWidget):
         self.scout_refresh_btn.setToolTip("通过本地只读 LCU 接口拉取当前对局（或上一局）10 人隐藏分与连胜/车队")
         self.scout_refresh_btn.clicked.connect(self._handle_refresh_lobby_scout_clicked)
         sl.addWidget(self.scout_refresh_btn)
-        lay.addWidget(summary_card)
+        radar_lay.addWidget(summary_card)
 
         # 1.5 Compact Snowball Local Elo Puzzle Bar (0-cost friend-group sharing)
         self.scout_puzzle_bar = QFrame()
@@ -3132,7 +3219,7 @@ class LookupWindow(QWidget):
         self.scout_export_btn.clicked.connect(self._handle_export_puzzle_clicked)
         pbl.addWidget(self.scout_export_btn)
 
-        lay.addWidget(self.scout_puzzle_bar)
+        radar_lay.addWidget(self.scout_puzzle_bar)
 
         # 2. Compact Insight Bar (Enemy Threat + Premades + Degraded Note)
         self.scout_insight_bar = QFrame()
@@ -3150,7 +3237,7 @@ class LookupWindow(QWidget):
         )
         ibl.addWidget(self.scout_insight_lbl, 1)
         self.scout_insight_bar.hide()
-        lay.addWidget(self.scout_insight_bar)
+        radar_lay.addWidget(self.scout_insight_bar)
 
         # 3. Scrollable 5v5 Roster / Empty State Area
         self.scout_scroll = QScrollArea()
@@ -3163,10 +3250,88 @@ class LookupWindow(QWidget):
         self.scout_body_lay.setContentsMargins(0, 2, 6, 6)
         self.scout_body_lay.setSpacing(10)
         self.scout_scroll.setWidget(self.scout_container)
-        lay.addWidget(self.scout_scroll, 1)
+        radar_lay.addWidget(self.scout_scroll, 1)
 
+        self.scout_subpages.addWidget(radar_page)
+        self._refresh_scout_submode_styles()
         self._render_lobby_scout()
         self.pages.addWidget(page)
+
+    def _refresh_scout_submode_styles(self) -> None:
+        active_qss = (
+            "QPushButton { background-color: rgba(13, 148, 136, 78); "
+            "border: 1px solid rgba(45, 212, 191, 185); border-radius: 7px; "
+            "padding: 2px 12px; color: #FFFFFF; font-size: 11px; font-weight: bold; }"
+        )
+        idle_qss = (
+            "QPushButton { background-color: rgba(30, 41, 59, 180); "
+            "border: 1px solid rgba(148, 163, 184, 52); border-radius: 7px; "
+            "padding: 2px 12px; color: #CBD5E1; font-size: 11px; }"
+            "QPushButton:hover { background-color: rgba(51, 65, 85, 225); border-color: #2DD4BF; color: #FFFFFF; }"
+        )
+        is_web = self._scout_submode == "web"
+        if hasattr(self, "scout_mode_web_btn"):
+            self.scout_mode_web_btn.setChecked(is_web)
+            self.scout_mode_web_btn.setStyleSheet(active_qss if is_web else idle_qss)
+        if hasattr(self, "scout_mode_radar_btn"):
+            self.scout_mode_radar_btn.setChecked(not is_web)
+            self.scout_mode_radar_btn.setStyleSheet(idle_qss if is_web else active_qss)
+
+    def _switch_scout_submode(self, mode: str) -> None:
+        norm = "radar" if str(mode).strip().lower() == "radar" else "web"
+        self._scout_submode = norm
+        if self.scout_subpages is not None:
+            self.scout_subpages.setCurrentIndex(0 if norm == "web" else 1)
+        self._refresh_scout_submode_styles()
+        if norm == "web" and self.rating_web_panel is not None:
+            self.rating_web_panel.ensure_loaded()
+        elif (
+            norm == "radar"
+            and self._lobby_scout_snapshot is None
+            and not self._lobby_scout_loading
+            and self._on_refresh_lobby_scout is not None
+        ):
+            self.set_lobby_scout_loading(True)
+            self._on_refresh_lobby_scout()
+
+    def _on_rating_lookup_prefs_changed(self, provider: str, riot_id: str) -> None:
+        self._cfg.rating_lookup_provider = provider
+        if riot_id:
+            self._cfg.last_rating_lookup_id = riot_id
+        try:
+            from hex_helper.config import save_config
+
+            save_config(self._cfg)
+        except Exception:
+            pass
+
+    def set_current_riot_id(self, riot_id: str) -> None:
+        """Update the locally detected LCU summoner Riot ID (GameName#TagLine) for direct lookup."""
+        clean = str(riot_id or "").strip().replace("＃", "#")
+        if not clean or "#" not in clean:
+            return
+        self._current_riot_id = clean
+        if hasattr(self, "scout_self_id_badge") and self.scout_self_id_badge is not None:
+            self.scout_self_id_badge.setText(f"● 当前账号：{clean}")
+            self.scout_self_id_badge.setStyleSheet(
+                "border: none; background: transparent; color: #5EEAD4; font-size: 11px; font-weight: bold;"
+            )
+        if self.rating_web_panel is not None:
+            viewing_web = self.pages.currentIndex() == 4 and self._scout_submode == "web"
+            self.rating_web_panel.set_current_riot_id(clean, auto_load_if_visible=viewing_web)
+
+    def open_embedded_rating_for(self, riot_id: str = "", *, provider: str | None = None) -> None:
+        """Jump to the embedded full-server hidden MMR tab and directly load the given Riot ID."""
+        if self.pages.currentIndex() != 4:
+            self._switch_page(4)
+        self._switch_scout_submode("web")
+        if self.rating_web_panel is not None:
+            if provider:
+                self.rating_web_panel.set_provider(provider, load_now=not bool(riot_id))
+            if riot_id:
+                self.rating_web_panel.lookup_riot_id(riot_id, user_initiated=True)
+            else:
+                self.rating_web_panel.ensure_loaded()
 
     def _handle_refresh_lobby_scout_clicked(self) -> None:
         if self._lobby_scout_loading:
@@ -3273,6 +3438,25 @@ class LookupWindow(QWidget):
         if hasattr(self, "scout_refresh_btn") and self.scout_refresh_btn is not None:
             self.scout_refresh_btn.setEnabled(True)
             self.scout_refresh_btn.setText("刷新 10 人")
+        if self.rating_web_panel is not None:
+            ally_chips: list[tuple[str, str]] = []
+            enemy_chips: list[tuple[str, str]] = []
+            if snapshot is not None:
+                for dst, cards in ((ally_chips, snapshot.my_team), (enemy_chips, snapshot.enemy_team)):
+                    for p_card in cards:
+                        rid = str(getattr(p_card, "riot_id", "") or "").strip()
+                        if not rid and "#" in str(p_card.summoner_name or ""):
+                            rid = str(p_card.summoner_name).strip()
+                        if rid:
+                            c_name = (
+                                self._store.display_hero_name(p_card.champion_id, p_card.champion_name)
+                                if (self._store is not None and p_card.champion_id)
+                                else (p_card.champion_name or "")
+                            )
+                            short_name = rid.split("#", 1)[0]
+                            lbl = f"{c_name}·{short_name}" if c_name else short_name
+                            dst.append((lbl, rid))
+            self.rating_web_panel.set_lobby_teams(ally_chips, enemy_chips)
         self._render_lobby_scout()
 
     def _get_scout_champion_pixmap(self, champ_id: str, size: int = 40, border_hex: str = "#38BDF8") -> QPixmap | None:
@@ -3532,6 +3716,23 @@ class LookupWindow(QWidget):
         score_col.addWidget(val_lbl)
         score_col.addWidget(cap_lbl)
         hl.addLayout(score_col)
+
+        target_rid = str(getattr(card, "riot_id", "") or "").strip()
+        if not target_rid and "#" in str(card.summoner_name or ""):
+            target_rid = str(card.summoner_name).strip()
+        if target_rid:
+            lookup_btn = QPushButton("查分")
+            lookup_btn.setFixedSize(42, 24)
+            lookup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            lookup_btn.setToolTip(f"在内嵌页面直接查看 {target_rid} 的全服隐藏分")
+            lookup_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(13, 148, 136, 48); "
+                "border: 1px solid rgba(45, 212, 191, 130); border-radius: 6px; "
+                "color: #5EEAD4; font-size: 10px; font-weight: bold; }"
+                "QPushButton:hover { background-color: rgba(20, 184, 166, 95); color: #FFFFFF; }"
+            )
+            lookup_btn.clicked.connect(lambda _c=False, r=target_rid: self.open_embedded_rating_for(r))
+            hl.addWidget(lookup_btn)
         return row
 
     def _clear_scout_body(self) -> None:
@@ -3772,13 +3973,22 @@ class LookupWindow(QWidget):
         if self._on_tab_changed is not None:
             tab_name = self._TAB_NAMES[idx] if 0 <= idx < len(self._TAB_NAMES) else str(idx)
             self._on_tab_changed(idx, tab_name)
-        if idx == 4 and self._lobby_scout_snapshot is None and not self._lobby_scout_loading and self._on_refresh_lobby_scout is not None:
-            self.set_lobby_scout_loading(True)
-            self._on_refresh_lobby_scout()
-        # Smooth OutCubic fade-in transition on page change (stop prior anim first to prevent dangling Qt C++ pointers)
+        if idx == 4:
+            if self._scout_submode == "web" and self.rating_web_panel is not None:
+                self.rating_web_panel.ensure_loaded()
+            if self._lobby_scout_snapshot is None and not self._lobby_scout_loading and self._on_refresh_lobby_scout is not None:
+                self.set_lobby_scout_loading(True)
+                self._on_refresh_lobby_scout()
+        # Smooth OutCubic fade-in transition on page change (stop prior anim first to prevent dangling Qt C++ pointers).
+        # Skip QGraphicsOpacityEffect on the embedded WebEngine tab to avoid Qt6 Windows GPU compositing flicker/blank view.
         self._stop_page_fade_anim()
         w = self.pages.currentWidget()
-        if w is not None and not self._closed:
+        skip_fade_for_web = (
+            idx == 4
+            and self.rating_web_panel is not None
+            and self.rating_web_panel.has_live_webengine
+        )
+        if w is not None and not self._closed and not skip_fade_for_web:
             eff = QGraphicsOpacityEffect(w)
             w.setGraphicsEffect(eff)
             anim = QPropertyAnimation(eff, b"opacity", self)
@@ -3900,6 +4110,10 @@ class LookupWindow(QWidget):
         self._cfg.auto_peek_on_death = self.peek_chk.isChecked()
         self._cfg.combo_overlay_enabled = self.combo_overlay_chk.isChecked()
         self._cfg.force_all_modes = self.force_mode_chk.isChecked()
+        if not self._commercial:
+            self._cfg.auto_accept_enabled = self.accept_chk.isChecked()
+            self._cfg.auto_accept_delay_s = self.accept_delay.value()
+            self._cfg.shop_sets_enabled = self.shop_chk.isChecked()
         self._cfg.clean_overlay_mode = self.clean_chk.isChecked()
         self._cfg.combo_auto_popup_on_picker = not self._cfg.clean_overlay_mode
         self._cfg.picker_recognition_enabled = self.picker_chk.isChecked()
@@ -4097,7 +4311,12 @@ class LookupWindow(QWidget):
         elif mode == "sc_t2s_fallback":
             short_txt, color = "免装简转繁", "#C8AA6E"
         else:
-            short_txt, color = "缺OCR包", "#FCA5A5"
+            from importlib.util import find_spec
+            if find_spec("rapidocr_onnxruntime") is not None:
+                short_txt, color = "AI 备选", "#C8AA6E"
+                summary = "Windows OCR 不可用，使用本地 PP-OCRv4 识别"
+            else:
+                short_txt, color = "缺OCR包", "#FCA5A5"
         if hasattr(self, "locale_ocr_hint_lbl") and self.locale_ocr_hint_lbl is not None:
             self.locale_ocr_hint_lbl.setText(short_txt)
             self.locale_ocr_hint_lbl.setStyleSheet(
@@ -4289,6 +4508,14 @@ class LookupWindow(QWidget):
         top_line.addWidget(sub_lbl)
         top_line.addStretch(1)
         title_col.addLayout(top_line)
+        from hex_helper.data.aram_balance import balance_detail
+        summary = balance_detail(hid)
+        if summary:
+            balance = QLabel(summary)
+            balance.setToolTip("普通大乱斗基础数值，海克斯模式可能另有调整，以游戏内为准。")
+            balance.setWordWrap(True)
+            balance.setStyleSheet("color: #BAD6ED; border: none; background: transparent; font-size: 11px;")
+            title_col.addWidget(balance)
 
         spells = self._store.get_hero_spells(hid)[:2]
         if spells:
@@ -4619,6 +4846,8 @@ class LookupWindow(QWidget):
         self._stop_page_fade_anim()
         if self._search_settle_timer is not None and self._search_settle_timer.isActive():
             self._search_settle_timer.stop()
+        if self.rating_web_panel is not None:
+            self.rating_web_panel.shutdown_webview()
         super().closeEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802

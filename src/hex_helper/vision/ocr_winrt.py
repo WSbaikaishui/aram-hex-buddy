@@ -98,7 +98,6 @@ class WinRtOcrEngine:
 
     async def _recognize_bgra_async(self, bgra: np.ndarray, pass_id: int = 1) -> list[OcrLine]:
         from winrt.windows.graphics.imaging import (
-            BitmapAlphaMode,
             BitmapPixelFormat,
             SoftwareBitmap,
         )
@@ -115,7 +114,6 @@ class WinRtOcrEngine:
                 BitmapPixelFormat.BGRA8,
                 int(w),
                 int(h),
-                BitmapAlphaMode.PREMULTIPLIED,
             )
             result = await self._engine.recognize_async(sb)
         finally:

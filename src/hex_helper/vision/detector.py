@@ -429,6 +429,8 @@ class AugmentPickerDetector:
         self.client_locale: str = normalize_client_locale(client_locale)
 
         self._last_title_thumb: np.ndarray | None = None
+        self._ai_band = None
+        self._next_ai_scan = 0.0
         self._pending_ids: tuple[str, ...] = ()
         self._stable_count: int = 0
         self._locked_cards: tuple[DetectedCard, ...] = ()
@@ -444,6 +446,8 @@ class AugmentPickerDetector:
         self.client_locale = normalize_client_locale(locale)
 
     def reset(self) -> None:
+        self._ai_band = None
+        self._next_ai_scan = 0.0
         self._last_title_thumb = None
         self._pending_ids = ()
         self._stable_count = 0
@@ -1488,6 +1492,10 @@ class AugmentPickerDetector:
         fh, fw = frame_bgr.shape[:2]
         cl, ct, cr, cb = self.card_band_roi.to_pixels(fw, fh)
         tl, tt, tr, tb = self.title_band_roi.to_pixels(fw, fh)
+        if self._ai_band and self._ai_band[:2] == (fw, fh) and (self._locked_cards or self._pending_ids):
+            tt, tb = self._ai_band[2:]
+        else:
+            self._ai_band = None
 
         def _base_gate_diag(skipped: bool) -> dict[str, Any]:
             d: dict[str, Any] = {
@@ -1510,6 +1518,7 @@ class AugmentPickerDetector:
                 "recovery_failed_slots": [],
                 "shadowed_pass2": [],
                 "gate_skipped": skipped,
+                "ai_title_band": self._ai_band is not None,
             }
             if capture_ms is not None:
                 d["capture_ms"] = round(float(capture_ms), 3)
@@ -1521,6 +1530,39 @@ class AugmentPickerDetector:
             return PickerDetectionResult(False, False, False, (), 0, True, True, _base_gate_diag(True))
 
         should_ocr, thumb, changed = self._quick_gate(card_crop, title_crop)
+        # Only probe a wider area on missed titles, and throttle idle scans.
+        fallback_lines = None
+        native_lines = None
+        probe_started = time.perf_counter()
+        paddle = getattr(self.ocr, "paddle_lines", None)
+        can_probe = (callable(paddle) and not self._locked_cards and not self._pending_ids
+                     and (force or time.monotonic() >= self._next_ai_scan))
+        if can_probe:
+            margin = max(tb - tt, int(fh * 0.075))
+            top, bottom = max(ct, tt - margin), min(cb, tb + margin)
+            wide = frame_bgr[top:bottom, tl:tr]
+            can_probe = wide.size > 0 and self._passes_idle_card_structure_gate(card_crop, wide)
+        if can_probe and should_ocr and not force and self.ocr.native is not None:
+            native_crop = _mask_excluded_regions(title_crop, game_rect.left + tl, game_rect.top + tt, exclude_rects)
+            native_lines = self._call_ocr(native_crop, dual_pass=False)
+            can_probe = (not _is_stat_anvil_lines(native_lines, client_locale=self.client_locale)
+                         and sum(bool(self.matcher.match_line(line.text)) for line in native_lines) < 2)
+        if can_probe:
+            from .hybrid_ocr import locate_titles
+            self._next_ai_scan = time.monotonic() + 1.5
+            clean = _mask_excluded_regions(wide, game_rect.left + tl, game_rect.top + top, exclude_rects or [])
+            found = paddle(clean)
+            row = locate_titles(found, self.matcher, tr - tl, bottom - top)
+            if row and not _is_stat_anvil_lines(found, client_locale=self.client_locale):
+                mid = int(sum(line.cy for line in row) / len(row)) + top
+                half = max((tb - tt) // 2, int(max(line.h for line in row) * 0.8))
+                tt, tb = max(top, mid - half), min(bottom, mid + half)
+                self._ai_band = (fw, fh, tt, tb)
+                title_crop = frame_bgr[tt:tb, tl:tr]
+                _, thumb, changed = self._quick_gate(card_crop, title_crop)
+                fallback_lines = [OcrLine(line.text, line.x, line.y + top - tt, line.w, line.h)
+                                  for line in found if tt <= line.cy + top < tb]
+                should_ocr = True
         if not force and not should_ocr:
             if not self._locked_cards and changed:
                 self._last_title_thumb = thumb
@@ -1539,17 +1581,22 @@ class AugmentPickerDetector:
 
         use_dual_pass = bool(prev_locked_cards or self._pending_ids or force)
         ocr_title_crop = _mask_excluded_regions(title_crop, band_origin_x, band_origin_y, excl)
-        t_ocr0 = time.perf_counter()
-        raw_lines = self._call_ocr(ocr_title_crop, dual_pass=use_dual_pass)
+        t_ocr0 = probe_started
+        if fallback_lines is not None:
+            raw_lines = fallback_lines
+        elif native_lines is not None:
+            raw_lines = native_lines
+        else:
+            raw_lines = self._call_ocr(ocr_title_crop, dual_pass=use_dual_pass)
         ocr_total_ms = (time.perf_counter() - t_ocr0) * 1000.0
-        ocr_timings = getattr(self.ocr, "last_pass_timings_ms", None)
+        ocr_timings = None if can_probe else getattr(self.ocr, "last_pass_timings_ms", None)
         if isinstance(ocr_timings, dict) and ("ocr_p1_ms" in ocr_timings or "ocr_p2_ms" in ocr_timings):
             ocr_p1_ms = float(ocr_timings.get("ocr_p1_ms", 0.0))
             ocr_p2_ms = float(ocr_timings.get("ocr_p2_ms", 0.0))
         else:
             ocr_p1_ms = round(ocr_total_ms, 3)
             ocr_p2_ms = 0.0
-        raw_shadowed_pass2: list[dict[str, Any]] = list(getattr(self.ocr, "last_shadowed_pass2", []) or [])
+        raw_shadowed_pass2 = [] if fallback_lines is not None else list(getattr(self.ocr, "last_shadowed_pass2", []) or [])
         shadowed_pass2 = _filter_excluded_shadowed_pass2(
             raw_shadowed_pass2,
             band_origin_x,
@@ -1934,6 +1981,7 @@ class AugmentPickerDetector:
                 "recovery_failed_slots": list(recovery_failed_slots),
                 "shadowed_pass2": shadowed_pass2,
                 "gate_skipped": False,
+                "ai_title_band": self._ai_band is not None,
             }
             if capture_ms is not None:
                 diag["capture_ms"] = round(float(capture_ms), 3)

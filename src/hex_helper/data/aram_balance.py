@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import json
+import logging
+from pathlib import Path
+
+from hex_helper.data.aramhex_sync import atomic_write_bytes, http_get_bytes
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,10 @@ class AramBalanceMod:
             else:
                 nerf_score += (1.0 - self.total_as) * 100
 
+        if self.energyregen_mod != 1.0:
+            parts.append(f"回能{_pct(self.energyregen_mod)}")
+            buff_score += max(0, self.energyregen_mod - 1)
+            nerf_score += max(0, 1 - self.energyregen_mod)
         if not parts:
             return "", "neutral"
         if buff_score > 0 and nerf_score == 0:
@@ -86,149 +95,86 @@ class AramBalanceMod:
         return " ".join(parts[:max_tokens]), sentiment
 
 
-# Official Riot ARAM balance modifiers (source: League Wiki Module:ChampionData/data, 134 non-default champions)
-_ARAM_BALANCE_RAW: dict[str, dict[str, float | int]] = {
-    '1': {'dmg_dealt': 0.95, 'dmg_taken': 1.05, 'shielding': 0.9},
-    '2': {'dmg_dealt': 1.05},
-    '3': {'dmg_dealt': 0.9, 'dmg_taken': 1.05},
-    '5': {'dmg_dealt': 0.95},
-    '6': {'dmg_taken': 1.05},
-    '7': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'ability_haste': 20},
-    '9': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '10': {'dmg_dealt': 0.95, 'dmg_taken': 1.1},
-    '12': {'dmg_dealt': 0.95, 'dmg_taken': 1.05, 'healing': 0.8},
-    '13': {'dmg_dealt': 1.05, 'dmg_taken': 0.95},
-    '14': {'dmg_dealt': 0.9, 'dmg_taken': 1.1, 'ability_haste': -10},
-    '15': {'dmg_dealt': 0.93, 'dmg_taken': 1.05},
-    '16': {'ability_haste': 10},
-    '17': {'dmg_dealt': 0.95, 'dmg_taken': 1.1, 'ability_haste': -15},
-    '18': {'dmg_dealt': 1.05, 'dmg_taken': 0.95},
-    '19': {'dmg_dealt': 1.05, 'dmg_taken': 0.95},
-    '20': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'healing': 1.1, 'shielding': 1.2, 'tenacity': 1.2},
-    '21': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '22': {'dmg_dealt': 1.05},
-    '23': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'healing': 1.2},
-    '24': {'dmg_dealt': 1.05, 'dmg_taken': 0.97},
-    '25': {'dmg_dealt': 0.95, 'dmg_taken': 1.1},
-    '26': {'dmg_dealt': 1.05, 'dmg_taken': 0.95},
-    '27': {'dmg_taken': 1.08},
-    '28': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'tenacity': 1.2},
-    '29': {'dmg_taken': 0.95},
-    '30': {'dmg_dealt': 0.93, 'dmg_taken': 1.05},
-    '31': {'dmg_taken': 1.1},
-    '34': {'dmg_dealt': 1.05},
-    '35': {'dmg_dealt': 1.05},
-    '36': {'dmg_dealt': 0.9, 'dmg_taken': 1.05, 'healing': 0.9},
-    '38': {'dmg_taken': 0.95},
-    '39': {'dmg_dealt': 1.05, 'ability_haste': 20},
-    '40': {'dmg_dealt': 0.95, 'dmg_taken': 1.05, 'healing': 0.9},
-    '41': {'dmg_dealt': 1.05},
-    '42': {'dmg_taken': 0.9, 'ability_haste': -20},
-    '44': {'dmg_taken': 1.1},
-    '45': {'dmg_dealt': 0.93, 'dmg_taken': 1.1},
-    '48': {'dmg_taken': 1.05},
-    '50': {'dmg_dealt': 0.95, 'dmg_taken': 1.15, 'healing': 0.8},
-    '55': {'tenacity': 1.2, 'ability_haste': 10},
-    '56': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'healing': 1.2},
-    '57': {'dmg_dealt': 0.85, 'dmg_taken': 1.1},
-    '58': {'healing': 1.1},
-    '60': {'dmg_dealt': 1.05, 'dmg_taken': 0.9, 'tenacity': 1.1},
-    '63': {'dmg_dealt': 0.95, 'dmg_taken': 1.1, 'ability_haste': -10},
-    '64': {'dmg_dealt': 1.05, 'dmg_taken': 0.95, 'healing': 1.1, 'shielding': 1.2, 'energyregen_mod': 1.2},
-    '67': {'dmg_taken': 0.95},
-    '74': {'dmg_dealt': 0.9, 'dmg_taken': 1.1},
-    '75': {'dmg_dealt': 0.9, 'dmg_taken': 1.05},
-    '76': {'dmg_dealt': 1.1},
-    '79': {'dmg_taken': 0.95},
-    '84': {'dmg_taken': 0.95, 'tenacity': 1.2, 'energyregen_mod': 1.2},
-    '85': {'energyregen_mod': 1.2},
-    '86': {'dmg_taken': 0.95},
-    '89': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '90': {'dmg_dealt': 0.9, 'dmg_taken': 1.1},
-    '91': {'dmg_dealt': 1.05, 'dmg_taken': 0.95, 'tenacity': 1.2},
-    '92': {'dmg_dealt': 1.05, 'dmg_taken': 0.92},
-    '96': {'dmg_dealt': 0.92, 'dmg_taken': 1.1},
-    '98': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '99': {'dmg_dealt': 0.9, 'dmg_taken': 1.1, 'shielding': 0.9},
-    '101': {'dmg_dealt': 0.93, 'dmg_taken': 1.05},
-    '102': {'dmg_taken': 0.95},
-    '103': {'healing': 0.9},
-    '105': {'dmg_dealt': 1.05, 'dmg_taken': 0.95, 'tenacity': 1.1},
-    '107': {'dmg_dealt': 1.05, 'dmg_taken': 0.92, 'tenacity': 1.2},
-    '111': {'dmg_dealt': 0.95, 'dmg_taken': 1.1},
-    '114': {'dmg_taken': 0.95},
-    '115': {'dmg_dealt': 0.92, 'dmg_taken': 1.2, 'ability_haste': -20},
-    '119': {'dmg_dealt': 1.05, 'dmg_taken': 0.95},
-    '120': {'dmg_dealt': 1.05, 'dmg_taken': 0.9, 'healing': 1.2, 'ability_haste': 10},
-    '121': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'healing': 1.2, 'tenacity': 1.2},
-    '122': {'dmg_dealt': 1.05},
-    '126': {'dmg_dealt': 1.05},
-    '127': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '133': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'tenacity': 1.2, 'total_as': 1.025},
-    '134': {'dmg_dealt': 1.05, 'ability_haste': 5},
-    '141': {'healing': 0.8, 'tenacity': 1.2},
-    '142': {'dmg_dealt': 1.1, 'dmg_taken': 0.95},
-    '143': {'dmg_dealt': 0.9, 'dmg_taken': 1.05, 'ability_haste': -10},
-    '145': {'dmg_taken': 0.9, 'total_as': 1.025},
-    '147': {'dmg_taken': 1.2, 'healing': 0.8, 'shielding': 0.8, 'ability_haste': -20},
-    '150': {'dmg_dealt': 1.05, 'dmg_taken': 0.95, 'total_as': 1.025},
-    '154': {'dmg_taken': 0.96, 'healing': 1.1},
-    '157': {'total_as': 1.025},
-    '161': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '164': {'dmg_dealt': 1.05, 'dmg_taken': 0.95, 'healing': 1.2, 'shielding': 1.1, 'ability_haste': 10},
-    '166': {'dmg_dealt': 1.05, 'dmg_taken': 0.95},
-    '202': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '203': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'total_as': 1.025},
-    '221': {'dmg_dealt': 1.1, 'dmg_taken': 0.95},
-    '222': {'dmg_dealt': 0.9, 'dmg_taken': 1.05},
-    '223': {'dmg_taken': 1.05},
-    '233': {'dmg_dealt': 1.05, 'healing': 1.1},
-    '234': {'dmg_dealt': 1.05},
-    '235': {'dmg_dealt': 0.92, 'dmg_taken': 1.05},
-    '236': {'dmg_dealt': 1.05, 'dmg_taken': 0.95, 'tenacity': 1.2, 'ability_haste': 10},
-    '238': {'dmg_dealt': 1.05, 'dmg_taken': 0.95, 'tenacity': 1.2, 'energyregen_mod': 1.2},
-    '240': {'dmg_dealt': 1.05, 'dmg_taken': 0.9},
-    '245': {'dmg_dealt': 1.1, 'tenacity': 1.2},
-    '246': {'dmg_dealt': 1.15, 'dmg_taken': 0.9, 'tenacity': 1.2, 'ability_haste': 20},
-    '254': {'dmg_dealt': 1.05, 'dmg_taken': 0.95},
-    '266': {'dmg_dealt': 1.05},
-    '267': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '268': {'dmg_taken': 0.95, 'total_as': 1.025, 'ability_haste': 20},
-    '412': {'dmg_taken': 1.05},
-    '420': {'dmg_dealt': 0.95, 'dmg_taken': 1.05, 'healing': 0.8},
-    '421': {'dmg_dealt': 1.05, 'dmg_taken': 0.9},
-    '427': {'dmg_dealt': 0.95, 'shielding': 0.9},
-    '429': {'dmg_dealt': 1.05},
-    '432': {'dmg_dealt': 1.15, 'dmg_taken': 0.85, 'healing': 1.2},
-    '497': {'dmg_taken': 0.95, 'ability_haste': 10},
-    '498': {'dmg_dealt': 1.05, 'total_as': 1.03},
-    '516': {'dmg_dealt': 0.9, 'dmg_taken': 1.05},
-    '517': {'dmg_dealt': 1.05},
-    '526': {'dmg_dealt': 0.95, 'shielding': 0.9},
-    '555': {'dmg_dealt': 1.1, 'dmg_taken': 0.9, 'tenacity': 1.2},
-    '711': {'dmg_dealt': 0.95},
-    '777': {'dmg_dealt': 1.05, 'dmg_taken': 0.97, 'total_as': 1.025},
-    '799': {'dmg_taken': 1.05},
-    '800': {'ability_haste': -10},
-    '805': {'dmg_dealt': 1.15},
-    '875': {'dmg_taken': 1.1},
-    '876': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '887': {'dmg_dealt': 1.02},
-    '888': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '893': {'ability_haste': 10},
-    '897': {'dmg_dealt': 1.05},
-    '901': {'dmg_taken': 1.02, 'ability_haste': -10},
-    '902': {'healing': 0.95, 'shielding': 0.9, 'ability_haste': -10},
-    '904': {'dmg_dealt': 0.95, 'dmg_taken': 1.05},
-    '910': {'dmg_dealt': 0.95},
-    '950': {'dmg_dealt': 1.1, 'ability_haste': 10},
-}
+BALANCE_URL = "https://raw.githubusercontent.com/WSbaikaishui/aram-hex-buddy/main/src/hex_helper/assets/aram_balance.json"
+BUNDLED = Path(__file__).resolve().parents[1] / "assets" / "aram_balance.json"
+log = logging.getLogger(__name__)
+
+
+def parse_balance(raw: bytes) -> dict:
+    if len(raw) > 250_000:
+        raise ValueError("平衡表过大")
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or data.get("mode") != "aram"
+            or type(data.get("revision")) is not int or not 0 < data["revision"] < 10**12):
+        raise ValueError("无效的平衡表版本或模式")
+    rows = data.get("heroes")
+    if not isinstance(rows, dict) or not 80 <= len(rows) <= 300:
+        raise ValueError("平衡表不完整")
+    for hid, mods in rows.items():
+        if not hid.isdecimal() or not isinstance(mods, dict):
+            raise ValueError("无效的英雄记录")
+        for field, value in mods.items():
+            if field == "ability_haste":
+                valid = type(value) is int and -100 <= value <= 100
+            else:
+                valid = (field in AramBalanceMod.__dataclass_fields__ and field != "hero_id"
+                         and type(value) in (int, float) and 0.25 <= value <= 3)
+            if not valid:
+                raise ValueError("无效的平衡参数")
+    return data
+
+
+_snapshot = parse_balance(BUNDLED.read_bytes())
+
+
+def load_balance(cache: Path, *, fetch=None) -> bool:
+    """Accept newer complete snapshots only. Never overwrite good data on a failed fetch."""
+    global _snapshot
+    path = cache / "static" / "aram_balance.json"
+    try:
+        raw = fetch(BALANCE_URL) if fetch else path.read_bytes()
+        candidate = parse_balance(raw)
+        if candidate["revision"] <= _snapshot["revision"]:
+            return False
+        if fetch:
+            atomic_write_bytes(path, raw)
+        _snapshot = candidate
+        get_aram_balance.cache_clear()
+        return True
+    except Exception as exc:
+        log.debug("Retaining local balance data: %s", exc)
+        return False
+
+
+def sync_balance(cache: Path, proxy_url: str = "") -> bool:
+    def fetch(url):
+        try:
+            return http_get_bytes(url, timeout=6, proxy_url=proxy_url)
+        except Exception:
+            mirror = url.replace("raw.githubusercontent.com/WSbaikaishui/aram-hex-buddy/main/",
+                                 "cdn.jsdelivr.net/gh/WSbaikaishui/aram-hex-buddy@main/")
+            return http_get_bytes(mirror, timeout=6, proxy_url=proxy_url)
+
+    return load_balance(cache, fetch=fetch)
+
+
+def balance_detail(hid: str) -> str:
+    mod = get_aram_balance(hid)
+    if not mod:
+        return ""
+    labels = {"dmg_dealt": "造成伤害", "dmg_taken": "承受伤害", "healing": "治疗",
+              "shielding": "护盾", "tenacity": "韧性", "total_as": "攻速", "energyregen_mod": "能量回复"}
+    parts = [f"{label} {getattr(mod, key)-1:+.0%}" for key, label in labels.items()
+             if getattr(mod, key) != 1]
+    if mod.ability_haste:
+        parts.append(f"技能急速 {mod.ability_haste:+d}")
+    return "大乱斗基础调整 · " + "  ".join(parts) if parts else ""
 
 
 @lru_cache(maxsize=256)
 def get_aram_balance(hero_id: str | int) -> AramBalanceMod | None:
     hid = str(hero_id).strip()
-    raw = _ARAM_BALANCE_RAW.get(hid)
+    raw = _snapshot["heroes"].get(hid)
     if not raw:
         return None
     return AramBalanceMod(

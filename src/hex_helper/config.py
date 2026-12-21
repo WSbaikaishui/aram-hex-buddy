@@ -304,6 +304,9 @@ class AppConfig:
     combo_drawer_size: list[int] | None = None
     combo_drawer_scale: float | None = None
     combo_overlay_enabled: bool = True
+    auto_accept_enabled: bool = False
+    auto_accept_delay_s: int = 2
+    shop_sets_enabled: bool = False
     clean_overlay_mode: bool = True
     picker_recognition_enabled: bool = True
     combo_auto_popup_on_picker: bool = False
@@ -313,6 +316,9 @@ class AppConfig:
     edge_pill_click_through: bool = True  # Win32 mouse pass-through on collapsed pills to avoid mid-fight misclicks
     champ_select_goal_mode: str = "climb"  # "climb" | "fun"
     lobby_scout_enabled: bool = True
+    rating_lookup_provider: str = "aramhex"  # "aramhex" | "aramkit" | "hexdata"
+    last_rating_lookup_id: str = ""
+    auto_show_rating_on_game_start: bool = True
     recap_template: str = DEFAULT_RECAP_TEMPLATE
     recap_visibility: RecapVisibilityOptions = field(default_factory=RecapVisibilityOptions)
     unsealed_user_ids: list[str] = field(default_factory=list)
@@ -475,6 +481,9 @@ class AppConfig:
             "drawer_show_build_recs",
             "champ_select_goal_mode",
             "lobby_scout_enabled",
+            "rating_lookup_provider",
+            "last_rating_lookup_id",
+            "auto_show_rating_on_game_start",
             "recap_template",
             "unsealed_user_ids",
             "acknowledged_notices",
@@ -486,6 +495,10 @@ class AppConfig:
                 setattr(cfg, key, raw[key])
 
         cfg.combo_overlay_enabled = bool(cfg.combo_overlay_enabled)
+        cfg.auto_accept_enabled = raw.get("auto_accept_enabled") is True
+        cfg.shop_sets_enabled = raw.get("shop_sets_enabled") is True
+        delay = raw.get("auto_accept_delay_s")
+        cfg.auto_accept_delay_s = max(0, min(8, delay)) if type(delay) is int else 2
         cfg.clean_overlay_mode = bool(cfg.clean_overlay_mode) and not cfg.combo_auto_popup_on_picker
         cfg.picker_recognition_enabled = bool(cfg.picker_recognition_enabled)
         cfg.combo_auto_popup_on_picker = not cfg.clean_overlay_mode
@@ -538,6 +551,10 @@ class AppConfig:
         dock_pos = str(getattr(cfg, "drawer_dock_position", "top") or "top").strip().lower()
         cfg.drawer_dock_position = dock_pos if dock_pos in ("top", "side") else "top"
         cfg.edge_pill_click_through = bool(getattr(cfg, "edge_pill_click_through", True))
+        rp = str(getattr(cfg, "rating_lookup_provider", "aramhex") or "aramhex").strip().lower()
+        cfg.rating_lookup_provider = rp if rp in ("aramhex", "aramkit", "hexdata") else "aramhex"
+        cfg.last_rating_lookup_id = str(getattr(cfg, "last_rating_lookup_id", "") or "").strip()
+        cfg.auto_show_rating_on_game_start = bool(getattr(cfg, "auto_show_rating_on_game_start", True))
         cfg.cloud_api_base = str(cfg.cloud_api_base or "").strip().rstrip("/")
         default_tier = _default_coach_tier()
         tier = str(cfg.coach_tier or default_tier).strip().lower()

@@ -53,6 +53,7 @@ hiddenimports = [
     "hex_helper.cloud.updater",
     "hex_helper.ui.account_dialogs",
     "hex_helper.ui.data_band_status",
+    "hex_helper.ui.external_rating_panel",
     "hex_helper.ui.legacy_telemetry_notice",
     "hex_helper.ui.hex_seal_overlay",
     "hex_helper.ui.hotkey_settings",
@@ -97,7 +98,16 @@ if _INCLUDE_DIRECT_GEMINI:
         "anyio",
         "websockets",
         "hex_helper.bridge.agent_bridge",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtWebChannel",
     ]
+
+ocr_data, ocr_bins, ocr_imports = collect_all("rapidocr_onnxruntime")
+datas += ocr_data
+binaries += ocr_bins
+hiddenimports += ocr_imports
+hiddenimports += ["onnxruntime"]
 
 excludes = [
     *(
@@ -144,7 +154,6 @@ excludes = [
     "pandas",
     "numba",
     "llvmlite",
-    "onnxruntime",
     "rembg",
     "skimage",
     "IPython",
@@ -173,9 +182,15 @@ excludes = [
     "python_pptx",
     "docx",
     "pypdf",
-    "PySide6.QtWebEngineCore",
-    "PySide6.QtWebEngineWidgets",
-    "PySide6.QtWebEngineQuick",
+    *(
+        [
+            "PySide6.QtWebEngineCore",
+            "PySide6.QtWebEngineWidgets",
+            "PySide6.QtWebEngineQuick",
+        ]
+        if not _INCLUDE_DIRECT_GEMINI
+        else ["PySide6.QtWebEngineQuick"]
+    ),
     "PySide6.QtQuick",
     "PySide6.QtQml",
     "PySide6.Qt3DCore",

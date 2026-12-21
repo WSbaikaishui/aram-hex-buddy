@@ -119,6 +119,7 @@ class PlayerScoutCard:
     dmg_gold_ratio: float = 0.0
     relation_buddies: int = 0
     relation_note: str = ""
+    riot_id: str = ""
 
 
 def _is_rated_card(card: PlayerScoutCard) -> bool:
@@ -663,6 +664,23 @@ def _extract_summoner_name(member: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_riot_id(member: dict[str, Any]) -> str:
+    """Extract canonical 'gameName#tagLine' from an LCU member/summoner payload when available."""
+    game_name = str(member.get("riotIdGameName") or member.get("gameName") or "").strip()
+    tag_line = str(member.get("riotIdTagLine") or member.get("tagLine") or "").strip().lstrip("#").strip()
+    if game_name and tag_line:
+        return f"{game_name}#{tag_line}"
+    for key in ("riotId", "summonerName", "displayName"):
+        raw = str(member.get(key) or "").strip().replace("＃", "#")
+        if "#" in raw:
+            left, right = raw.split("#", 1)
+            left = left.strip()
+            right = right.strip().lstrip("#").strip()
+            if left and right:
+                return f"{left}#{right}"
+    return ""
+
+
 def _build_selection_lookup(game_data: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
     by_puuid: dict[str, str] = {}
     by_sid: dict[str, str] = {}
@@ -896,6 +914,7 @@ def _scout_teams_readonly(
         nonlocal degraded_count, scouted_idx
         puuid = str(member.get("puuid") or "").strip()
         summoner_name = _extract_summoner_name(member)
+        riot_id = _extract_riot_id(member)
 
         cid_int = _safe_int(member.get("championId"), 0)
         champ_id = str(cid_int) if cid_int > 0 else ""
@@ -1001,6 +1020,7 @@ def _scout_teams_readonly(
             eval_tags=eval_tags,
             avg_dpm=avg_dpm,
             dmg_gold_ratio=dmg_gold_ratio,
+            riot_id=riot_id,
         )
         return card, game_ids
 
@@ -1215,6 +1235,8 @@ def scout_last_match_readonly(
                 or part.get("summonerName")
                 or ""
             ).strip(),
+            "gameName": str(player.get("gameName") or player.get("riotIdGameName") or "").strip(),
+            "tagLine": str(player.get("tagLine") or player.get("riotIdTagLine") or "").strip(),
             "summonerId": player.get("summonerId"),
             "championId": _safe_int(part.get("championId"), 0),
         }
@@ -1269,14 +1291,18 @@ def scout_champ_select_allies_readonly(
     for entry in my_team_raw:
         puuid = str(entry.get("puuid") or "").strip()
         sname = _extract_summoner_name(entry)
+        riot_id = _extract_riot_id(entry)
         sid = entry.get("summonerId")
-        if not puuid and sid is not None and callable(get_by_id):
+        if (not puuid or not riot_id) and sid is not None and callable(get_by_id):
             try:
                 summ = get_by_id(sid)
                 if isinstance(summ, dict):
-                    puuid = str(summ.get("puuid") or "").strip()
+                    if not puuid:
+                        puuid = str(summ.get("puuid") or "").strip()
                     if not sname:
                         sname = _extract_summoner_name(summ)
+                    if not riot_id:
+                        riot_id = _extract_riot_id(summ)
             except Exception:
                 pass
         cid = _safe_int(entry.get("championId"), 0)
@@ -1286,6 +1312,7 @@ def scout_champ_select_allies_readonly(
             {
                 "puuid": puuid,
                 "summonerName": sname,
+                "riotId": riot_id,
                 "summonerId": sid,
                 "championId": cid,
             }

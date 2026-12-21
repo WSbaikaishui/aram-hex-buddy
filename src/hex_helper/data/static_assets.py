@@ -460,6 +460,39 @@ class StaticAssetsManager:
             return self.augment_icon_urls.get(k)
         return None
 
+    def refresh_cached_icons(self, *, stopped=lambda: False, limit=32) -> tuple[int, int]:
+        """Refresh a bounded batch per patch without deleting the working icon first."""
+        from io import BytesIO
+        from PIL import Image
+
+        updated = failed = 0
+        for kind in ("champion", "item", "augment", "spell"):
+            for path in sorted((self.icons_dir / kind).glob("*.png")):
+                if stopped() or updated + failed >= limit:
+                    return updated, failed
+                url = self.get_icon_url(kind, path.stem)
+                if not url or not url.startswith("https://"):
+                    continue
+                marker = path.with_suffix(".version")
+                stamp = f"{self._ddragon_version} {url}"
+                try:
+                    if marker.exists() and marker.read_text(encoding="utf-8") == stamp:
+                        continue
+                    raw = self._fetcher(url)
+                    if len(raw) > 4_000_000:
+                        raise ValueError("Oversized icon")
+                    with Image.open(BytesIO(raw)) as img:
+                        if max(img.size) > 1024 or min(img.size) < 8:
+                            raise ValueError("Invalid icon dimensions")
+                        img.verify()
+                    atomic_write_bytes(path, raw)
+                    atomic_write_bytes(marker, stamp.encode("utf-8"))
+                    updated += 1
+                except Exception as exc:
+                    logger.debug("Icon refresh skipped %s: %s", path.name, exc)
+                    failed += 1
+        return updated, failed
+
     def ensure_icon(self, kind: str, key: str) -> Path | None:
         """Download and disk-cache an icon PNG (CN CDN -> DDragon/CDragon fallback + 6h 404 negative cache)."""
         safe_key = "".join(ch for ch in str(key) if ch.isalnum() or ch in ("_", "-"))

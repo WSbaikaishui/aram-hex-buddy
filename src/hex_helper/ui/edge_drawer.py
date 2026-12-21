@@ -313,6 +313,7 @@ class EdgeBuildDrawer(QWidget):
         on_toggle_screen_recording: Callable[[bool], None] | None = None,
         on_toggle_build_recs: Callable[[bool], None] | None = None,
         on_request_restore_game_focus: Callable[[], None] | None = None,
+        on_open_rating_overlay: Callable[[str], None] | None = None,
         show_build_recs: bool = True,
         dock_position: str = "side",
         pill_click_through: bool = False,
@@ -352,6 +353,7 @@ class EdgeBuildDrawer(QWidget):
         self._on_toggle_screen_recording = on_toggle_screen_recording
         self._on_toggle_build_recs = on_toggle_build_recs
         self._on_request_restore_game_focus = on_request_restore_game_focus
+        self._on_open_rating_overlay = on_open_rating_overlay
         self._allow_screen_recording: bool = False
         self._show_build_recs: bool = bool(show_build_recs)
         _dock_norm = str(dock_position or "side").strip().lower()
@@ -787,6 +789,18 @@ class EdgeBuildDrawer(QWidget):
             "QPushButton:hover { border-color: #0AC8B9; color: #F0E6D2; }"
         )
         self.radar_detail_btn.clicked.connect(self._toggle_radar_detail)
+        self.radar_web_btn = QPushButton("全服查分")
+        self.radar_web_btn.setFixedHeight(17)
+        self.radar_web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.radar_web_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.radar_web_btn.setToolTip("在局内直接弹出内嵌全服隐藏分窗（免切屏）")
+        self.radar_web_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(13, 148, 136, 78); border: 1px solid rgba(45, 212, 191, 155); "
+            "color: #CCFBF1; font-size: 9px; font-weight: bold; padding: 0px 6px; border-radius: 2px; }"
+            "QPushButton:hover { background-color: rgba(20, 184, 166, 125); color: #FFFFFF; }"
+        )
+        self.radar_web_btn.clicked.connect(self._on_radar_web_lookup_clicked)
+        self.radar_web_btn.setVisible(self._on_open_rating_overlay is not None)
         self.radar_dismiss_btn = QPushButton("×")
         self.radar_dismiss_btn.setFixedSize(16, 16)
         self.radar_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -800,6 +814,7 @@ class EdgeBuildDrawer(QWidget):
         rd_hdr.addWidget(self.radar_title_lbl)
         rd_hdr.addWidget(self.radar_premade_lbl)
         rd_hdr.addStretch(1)
+        rd_hdr.addWidget(self.radar_web_btn)
         rd_hdr.addWidget(self.radar_detail_btn)
         rd_hdr.addWidget(self.radar_dismiss_btn)
         rd_lay.addLayout(rd_hdr)
@@ -4189,11 +4204,36 @@ class EdgeBuildDrawer(QWidget):
                 rl.addWidget(name_lbl)
                 rl.addStretch(1)
                 rl.addWidget(meta_lbl)
+                target_rid = str(getattr(card, "riot_id", "") or "").strip()
+                if not target_rid and "#" in str(card.summoner_name or ""):
+                    target_rid = str(card.summoner_name).strip()
+                if target_rid and self._on_open_rating_overlay is not None:
+                    qbtn = QPushButton("查")
+                    qbtn.setFixedSize(22, 16)
+                    qbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    qbtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    qbtn.setToolTip(f"在局内直接查看 {target_rid} 的全服隐藏分")
+                    qbtn.setStyleSheet(
+                        "QPushButton { background-color: rgba(13, 148, 136, 65); "
+                        "border: 1px solid rgba(45, 212, 191, 140); border-radius: 2px; "
+                        "color: #5EEAD4; font-size: 9px; font-weight: bold; padding: 0px; }"
+                        "QPushButton:hover { background-color: rgba(20, 184, 166, 120); color: #FFFFFF; }"
+                    )
+                    qbtn.clicked.connect(lambda _c=False, r=target_rid: self._on_radar_player_lookup_clicked(r))
+                    rl.addWidget(qbtn)
                 self.radar_detail_lay.addWidget(row)
                 row.show()
 
         _append_section("我方战力", snapshot.my_team, "#0AC8B9")
         _append_section("敌方战力", snapshot.enemy_team, "#FCA5A5")
+
+    def _on_radar_web_lookup_clicked(self) -> None:
+        if self._on_open_rating_overlay is not None:
+            self._on_open_rating_overlay("")
+
+    def _on_radar_player_lookup_clicked(self, riot_id: str) -> None:
+        if self._on_open_rating_overlay is not None:
+            self._on_open_rating_overlay(riot_id)
 
     def _toggle_radar_detail(self) -> None:
         self._radar_detail_expanded = not self._radar_detail_expanded

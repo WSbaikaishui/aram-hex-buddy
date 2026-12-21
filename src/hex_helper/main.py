@@ -240,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     qt_app = QApplication(sys.argv)
     init_hextech_fonts()
     qt_app.setWindowIcon(load_app_icon())
@@ -286,6 +287,18 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 importlib.import_module(mod_name)
                 verified_modules.append(mod_name)
+            # Exercise actual model loading in frozen builds, even on hosts with WinRT.
+            from hex_helper.vision.hybrid_ocr import HybridOCR
+            import numpy as np
+            def unavailable_native(_):
+                raise RuntimeError("smoke test requests PP-OCR")
+
+            probe = HybridOCR(unavailable_native, "zh-Hans-CN")
+            probe.paddle_lines(np.zeros((64, 320, 3), dtype=np.uint8))
+            if probe.failed or probe.model is None:
+                raise RuntimeError("无法加载本地 PP-OCRv4 模型")
+            probe.close()
+            verified_modules.append("rapidocr_onnxruntime")
             smoke_info = {
                 "ok": True,
                 "commercial": is_commercial_edition(),

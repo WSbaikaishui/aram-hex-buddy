@@ -565,8 +565,8 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
         public = {
             "version": args.version,
             "changelog": os.environ.get("HEX_RELEASE_NOTES") or (
-                "新增清爽选卡、红蓝方提示和一键升级。选人或对局期间会等本局结束再重启。"
-                if args.version == "1.6.7-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
+                "新增主窗口与局内全服隐藏分内嵌直查（读条/开局自动加载 AramHex/ARAMKit/Hexdata、我方/敌方 10 人一键切查、开打自动收起）。"
+                if args.version == "1.6.9-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
             ),
             "artifacts": {
                 key: {"name": Path(str(meta["path"])).name, "size": meta["bytes"], "sha256": meta["sha256"]}
