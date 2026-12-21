@@ -476,9 +476,9 @@ def test_augment_overlay_ai_override_badges_and_reroll_tip_styling() -> None:
         assert "本地数据高胜率" in labels
         assert not any("联动反超首选" in t or "S 首选" in t for t in labels)
 
-        # Verify cyan-gold border on AI-recommended card
+        # Verify cyan border on AI-recommended card (no yellow tint)
         roots = ov.findChildren(QFrame, "PanelRoot")
-        assert any("border: 2px solid #0AC8B9; border-top: 3px solid #F0E6D2;" in w.styleSheet() for w in roots)
+        assert any("border: 2px solid #0AC8B9; border-top: 3px solid #5EEAD4;" in w.styleSheet() for w in roots)
 
         # Verify amber reroll banner styling from coach_augment_tip ("🎲" / "建议刷新" / "骰子")
         assert ov._coach_banner is not None

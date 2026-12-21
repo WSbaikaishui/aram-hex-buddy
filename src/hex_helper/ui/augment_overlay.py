@@ -68,18 +68,20 @@ class _SingleBadgeCard(QFrame):
         self.setObjectName("PanelRoot")
         if item.ai_recommended or (self._is_best and u is not None and u.overridden_by_combo):
             self.setStyleSheet(
-                "QFrame#PanelRoot { background-color: rgba(9, 20, 40, 246); "
-                "border: 2px solid #0AC8B9; border-top: 3px solid #F0E6D2; border-radius: 2px; }"
+                "QFrame#PanelRoot { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 rgba(8, 38, 52, 244), stop:1 rgba(10, 18, 32, 246)); "
+                "border: 2px solid #0AC8B9; border-top: 3px solid #5EEAD4; border-radius: 10px; }"
             )
         elif item.is_best and not item.ai_downgraded_local_best:
             self.setStyleSheet(
-                "QFrame#PanelRoot { background-color: rgba(9, 20, 40, 246); "
-                "border: 2px solid #C89B3C; border-top: 3px solid #F0E6D2; border-radius: 2px; }"
+                "QFrame#PanelRoot { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 rgba(8, 46, 40, 244), stop:1 rgba(10, 18, 32, 246)); "
+                "border: 2px solid #10B981; border-top: 3px solid #34D399; border-radius: 10px; }"
             )
         else:
             self.setStyleSheet(
-                "QFrame#PanelRoot { background: rgba(12, 20, 32, 218); "
-                "border: 1px solid rgba(148,163,184,60); border-radius: 6px; }"
+                "QFrame#PanelRoot { background-color: rgba(13, 19, 32, 224); "
+                "border: 1px solid rgba(148, 163, 184, 58); border-radius: 10px; }"
             )
 
         card_w = max(168, min(258, int(card_width)))
@@ -104,61 +106,81 @@ class _SingleBadgeCard(QFrame):
         top.setSpacing(2 if compact else (3 if narrow_top else 4))
         if item.ai_recommended:
             tier_text = "◈AI首选" if ultra_compact else "◈ AI 对位首选"
-            t_pad = "1px 2px" if ultra_compact else ("1px 3px" if compact else ("1px 4px" if narrow_top else "1px 5px"))
+            t_pad = "1px 3px" if ultra_compact else ("1px 4px" if compact else ("1px 5px" if narrow_top else "2px 6px"))
             t_fs = "9px" if compact else "11px"
             t_lbl = QLabel(tier_text)
             t_lbl.setStyleSheet(
-                "background-color: rgba(10, 200, 185, 42); border: 1px solid #0AC8B9; "
-                f"border-radius: 2px; padding: {t_pad}; color: #F0E6D2; "
+                "background-color: rgba(10, 200, 185, 44); border: 1px solid #2DD4BF; "
+                f"border-radius: 5px; padding: {t_pad}; color: #ECFEFF; "
                 f"font-weight: bold; font-size: {t_fs};"
             )
         elif item.ai_downgraded_local_best:
             tier_text = f"{item.score.tier} 本地高胜" if compact else "本地数据高胜率"
             t_lbl = QLabel(tier_text)
             t_qss = (
-                "background-color: rgba(48, 36, 16, 210); border: 1px solid #785A28; "
-                "border-radius: 2px; color: #C8AA6E; font-weight: bold;"
+                "background-color: rgba(30, 41, 59, 220); border: 1px solid #64748B; "
+                "border-radius: 5px; color: #CBD5E1; font-weight: bold;"
             )
             if ultra_compact:
-                t_qss = f"{t_qss} padding: 1px 2px; font-size: 9px;"
+                t_qss = f"{t_qss} padding: 1px 3px; font-size: 9px;"
             elif compact:
-                t_qss = f"{t_qss} padding: 1px 3px; font-size: 10px;"
-            elif narrow_top:
                 t_qss = f"{t_qss} padding: 1px 4px; font-size: 10px;"
+            elif narrow_top:
+                t_qss = f"{t_qss} padding: 1px 5px; font-size: 10px;"
             else:
-                t_qss = f"{t_qss} padding: 1px 5px; font-size: 11px;"
+                t_qss = f"{t_qss} padding: 2px 6px; font-size: 11px;"
             t_lbl.setStyleSheet(t_qss)
         elif self._is_best and u is not None and u.overridden_by_combo:
             tier_text = "◈反超首选" if ultra_compact else ("◈ 反超首选" if narrow_top else "◈ 联动反超首选")
-            t_pad = "1px 2px" if ultra_compact else ("1px 3px" if compact else ("1px 4px" if narrow_top else "1px 5px"))
+            t_pad = "1px 3px" if ultra_compact else ("1px 4px" if compact else ("1px 5px" if narrow_top else "2px 6px"))
             t_fs = "9px" if compact else "11px"
             t_lbl = QLabel(tier_text)
             t_lbl.setStyleSheet(
-                "background-color: rgba(10, 200, 185, 42); border: 1px solid #0AC8B9; "
-                f"border-radius: 2px; padding: {t_pad}; color: #F0E6D2; "
+                "background-color: rgba(10, 200, 185, 44); border: 1px solid #2DD4BF; "
+                f"border-radius: 5px; padding: {t_pad}; color: #ECFEFF; "
+                f"font-weight: bold; font-size: {t_fs};"
+            )
+        elif item.is_best:
+            tier_text = f"★{item.score.tier}首选" if ultra_compact else f"★ {item.score.tier} 首选"
+            t_pad = "1px 3px" if ultra_compact else ("1px 4px" if compact else ("1px 5px" if narrow_top else "2px 6px"))
+            t_fs = "9px" if compact else "11px"
+            t_lbl = QLabel(tier_text)
+            t_lbl.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 52); border: 1px solid #34D399; "
+                f"border-radius: 5px; padding: {t_pad}; color: #ECFDF5; "
                 f"font-weight: bold; font-size: {t_fs};"
             )
         else:
-            if item.is_best:
-                tier_text = f"◈{item.score.tier}首选" if ultra_compact else f"◈ {item.score.tier} 首选"
-            else:
-                tier_text = item.score.tier
+            tier_text = item.score.tier
             t_lbl = QLabel(tier_text)
-            t_qss = tier_badge_qss(item.score.tier)
+            if item.score.tier in ("S+", "S"):
+                t_qss = (
+                    "background-color: rgba(56, 189, 248, 30); border: 1px solid rgba(56, 189, 248, 120); "
+                    "border-radius: 5px; color: #7DD3FC; font-weight: bold;"
+                )
+            elif item.score.tier in ("C", "D"):
+                t_qss = (
+                    "background-color: rgba(239, 68, 68, 28); border: 1px solid rgba(248, 113, 113, 110); "
+                    "border-radius: 5px; color: #FCA5A5; font-weight: bold;"
+                )
+            else:
+                t_qss = tier_badge_qss(item.score.tier)
             if ultra_compact:
-                t_qss = f"{t_qss} padding: 1px 2px; font-size: 9px;"
+                t_qss = f"{t_qss} padding: 1px 3px; font-size: 9px;"
             elif compact:
-                t_qss = f"{t_qss} padding: 1px 3px; font-size: 10px;"
+                t_qss = f"{t_qss} padding: 1px 4px; font-size: 10px;"
             elif narrow_top:
-                t_qss = f"{t_qss} padding: 1px 4px; font-size: 11px;"
+                t_qss = f"{t_qss} padding: 1px 5px; font-size: 11px;"
+            else:
+                t_qss = f"{t_qss} padding: 1px 6px; font-size: 11px;"
             t_lbl.setStyleSheet(t_qss)
         top.addWidget(t_lbl)
 
         if not clean and u is not None and item.score.games >= 30:
             hs_color = (
-                "#F0E6D2"
+                "#6EE7B7"
                 if (item.ai_recommended or (item.is_best and not item.ai_downgraded_local_best) or u.final_hex_score >= 78.0)
-                else ("#FCA5A5" if u.final_hex_score < 45.0 else "#C8AA6E")
+                else ("#FCA5A5" if u.final_hex_score < 45.0 else "#94A3B8")
             )
             hs_text = f"{u.final_hex_score:.1f}" if ultra_compact else f"{u.final_hex_score:.1f}分"
             hs_fs = "9px" if ultra_compact else ("10px" if compact else ("11px" if narrow_top else "12px"))
@@ -178,21 +200,21 @@ class _SingleBadgeCard(QFrame):
         delta_pct = item.score.delta * 100.0
         if u is not None and u.shift_label:
             if u.shift_kind == "synergy":
-                pill_bg, pill_fg = "rgba(6, 48, 56, 215)", "#0AC8B9"
+                pill_bg, pill_fg = "rgba(6, 48, 56, 215)", "#2DD4BF"
             elif u.shift_kind == "gamble":
-                pill_bg, pill_fg = "rgba(56, 36, 8, 215)", "#F59E0B"
+                pill_bg, pill_fg = "rgba(46, 16, 101, 215)", "#C4B5FD"
             elif u.shift_kind == "conflict":
                 pill_bg, pill_fg = "rgba(68, 16, 22, 215)", "#FCA5A5"
             elif u.shift_kind == "decay":
-                pill_bg, pill_fg = "rgba(58, 40, 10, 215)", "#F59E0B"
+                pill_bg, pill_fg = "rgba(56, 24, 38, 215)", "#FDA4AF"
             else:
-                pill_bg, pill_fg = "rgba(20, 32, 48, 215)", "#C8AA6E"
-            p_pad = "1px 2px" if ultra_compact else ("1px 3px" if compact else ("1px 4px" if narrow_top else "1px 5px"))
+                pill_bg, pill_fg = "rgba(20, 32, 48, 215)", "#7DD3FC"
+            p_pad = "1px 3px" if ultra_compact else ("1px 4px" if compact else ("1px 5px" if narrow_top else "1px 6px"))
             p_fs = "9px" if compact else "10px"
             d_lbl = QLabel(u.shift_label)
             d_lbl.setStyleSheet(
                 f"background-color: {pill_bg}; border: 1px solid {pill_fg}; "
-                f"border-radius: 2px; padding: {p_pad}; color: {pill_fg}; "
+                f"border-radius: 5px; padding: {p_pad}; color: {pill_fg}; "
                 f"font-weight: bold; font-size: {p_fs};"
             )
             delta_tip = f"单卡胜率差 {delta_pct:+.1f}%"
@@ -203,12 +225,12 @@ class _SingleBadgeCard(QFrame):
         elif not clean:
             if pct is not None:
                 d_color = (
-                    "#0AC8B9"
+                    "#34D399"
                     if (pct >= 65.0 or delta_pct >= 0.5)
-                    else ("#FCA5A5" if item.score.is_below_rarity_par else "#F0E6D2")
+                    else ("#FCA5A5" if item.score.is_below_rarity_par else "#E2E8F0")
                 )
             else:
-                d_color = "#0AC8B9" if delta_pct >= 0.5 else ("#FCA5A5" if delta_pct <= -1.5 else "#F0E6D2")
+                d_color = "#34D399" if delta_pct >= 0.5 else ("#FCA5A5" if delta_pct <= -1.5 else "#E2E8F0")
             d_fs = "11px" if compact else "13px"
             d_lbl = QLabel(f"{delta_pct:+.1f}%")
             d_lbl.setStyleSheet(f"border: none; background: transparent; color: {d_color}; font-weight: bold; font-size: {d_fs};")
@@ -222,12 +244,16 @@ class _SingleBadgeCard(QFrame):
         mid = QHBoxLayout()
         wr_text = f"胜率 {item.score.raw_win_rate * 100:.1f}%" if item.score.games >= 30 else "样本不足"
         wr_lbl = QLabel(wr_text)
-        wr_lbl.setStyleSheet("border: none; background: transparent; font-weight: bold; font-size: 12px; color: #F0E6D2;")
+        wr_lbl.setStyleSheet(
+            "border: none; background: transparent; font-weight: bold; font-size: 13px; color: #F8FAFC;"
+            if self._is_best
+            else "border: none; background: transparent; font-weight: bold; font-size: 12px; color: #E2E8F0;"
+        )
         g_lbl = QLabel(_compact_sample_text(item.score))
         g_lbl.setStyleSheet(
-            "border: none; background: transparent; color: #C8AA6E; font-size: 11px;"
+            "border: none; background: transparent; color: #94A3B8; font-size: 11px;"
             if item.score.low_sample
-            else "border: none; background: transparent; color: #A09B8C; font-size: 11px;"
+            else "border: none; background: transparent; color: #64748B; font-size: 11px;"
         )
         if stat_tooltip:
             wr_lbl.setToolTip(stat_tooltip)
@@ -255,19 +281,19 @@ class _SingleBadgeCard(QFrame):
                       d_warn_txt or d_hint_txt or (u and u.shift_reason) or item.archetype_hint)
             if not reason and item.destiny_items:
                 reason = "搭配 " + item.destiny_items[0].name
-            reason = reason or ("按 F2 重扫" if item.uncertain else
+            reason = reason or ("按 F10 重扫" if item.uncertain else
                                 ("样本较少，谨慎选择" if item.score.games < 30 else f"胜率差 {delta_pct:+.1f}%"))
             line = QLabel()
             line.setTextFormat(Qt.TextFormat.PlainText)
             line.setText(line.fontMetrics().elidedText(str(reason), Qt.TextElideMode.ElideRight, card_w - h_pad*2 - 6))
             line.setToolTip(str(reason))
-            color = "#FCA5A5" if conflict or d_warn_txt else "#CBD5E1"
-            line.setStyleSheet(f"background: transparent; border: none; color: {color};")
+            color = "#FCA5A5" if conflict or d_warn_txt else ("#A7F3D0" if self._is_best else "#94A3B8")
+            line.setStyleSheet(f"background: transparent; border: none; color: {color}; font-size: 11px;")
             lay.addWidget(line)
         elif d_hint_txt or d_warn_txt:
             d_fs = "10px" if compact else "11px"
             if d_hint_txt:
-                d_color = "#0AC8B9" if ("(+" in d_hint_txt and not d_warn_txt) else "#C8AA6E"
+                d_color = "#0AC8B9" if ("(+" in d_hint_txt and not d_warn_txt) else "#7DD3FC"
                 d_hint = QLabel(d_hint_txt)
                 d_hint.setWordWrap(True)
                 d_hint.setToolTip(d_hint_txt)
@@ -282,29 +308,29 @@ class _SingleBadgeCard(QFrame):
                 dw_lbl.setToolTip(d_warn_txt)
                 dw_lbl.setStyleSheet(
                     "background-color: rgba(68, 16, 22, 210); border: 1px solid #DC2626; "
-                    "border-radius: 2px; padding: 2px 6px; color: #FECACA; font-size: 10px; font-weight: bold;"
+                    "border-radius: 5px; padding: 2px 6px; color: #FECACA; font-size: 10px; font-weight: bold;"
                 )
                 lay.addWidget(dw_lbl)
         elif item.destiny_items:
             top_d = " / ".join(f"{d.name}({d.delta * 100:+.1f}%)" for d in item.destiny_items[:2])
             d_hint = QLabel(f"◈ 命运绑定：{top_d}")
             d_hint.setWordWrap(True)
-            d_hint.setStyleSheet("border: none; background: transparent; color: #C8AA6E; font-size: 11px;")
+            d_hint.setStyleSheet("border: none; background: transparent; color: #7DD3FC; font-size: 11px;")
             lay.addWidget(d_hint)
         elif item.is_transmute:
             tx_lbl = QLabel("⚡ 质变 · 自动识别")
             tx_lbl.setStyleSheet(
                 "background-color: rgba(58, 20, 74, 210); border: 1px solid #D946EF; "
-                "border-radius: 2px; padding: 2px 6px; color: #F5D0FE; font-size: 10px; font-weight: bold;"
+                "border-radius: 5px; padding: 2px 6px; color: #F5D0FE; font-size: 10px; font-weight: bold;"
             )
             lay.addWidget(tx_lbl)
         elif u is not None and u.shift_reason:
             if u.shift_kind == "conflict":
                 sr_prefix, sr_bg, sr_bd, sr_fg = "▽ ", "rgba(68, 16, 22, 210)", "#DC2626", "#FECACA"
             elif u.shift_kind == "decay":
-                sr_prefix, sr_bg, sr_bd, sr_fg = "▽ ", "rgba(58, 40, 10, 210)", "#D97706", "#FDE68A"
+                sr_prefix, sr_bg, sr_bd, sr_fg = "▽ ", "rgba(56, 24, 38, 215)", "#FB7185", "#FDA4AF"
             elif u.shift_kind == "gamble":
-                sr_prefix, sr_bg, sr_bd, sr_fg = "◈ ", "rgba(56, 36, 8, 210)", "#F59E0B", "#FDE68A"
+                sr_prefix, sr_bg, sr_bd, sr_fg = "◈ ", "rgba(46, 16, 101, 215)", "#A78BFA", "#DDD6FE"
             else:
                 sr_prefix, sr_bg, sr_bd, sr_fg = "◈ ", "rgba(8, 42, 54, 210)", "#0AC8B9", "#A5F3FC"
             sr_lbl = QLabel(f"{sr_prefix}{u.shift_reason}")
@@ -312,7 +338,7 @@ class _SingleBadgeCard(QFrame):
             sr_lbl.setToolTip(u.shift_reason)
             sr_lbl.setStyleSheet(
                 f"background-color: {sr_bg}; border: 1px solid {sr_bd}; "
-                f"border-radius: 2px; padding: 2px 6px; color: {sr_fg}; font-size: 10px; font-weight: bold;"
+                f"border-radius: 5px; padding: 2px 6px; color: {sr_fg}; font-size: 10px; font-weight: bold;"
             )
             lay.addWidget(sr_lbl)
         elif item.archetype_hint:
@@ -320,22 +346,20 @@ class _SingleBadgeCard(QFrame):
             sp_lbl.setWordWrap(True)
             sp_lbl.setStyleSheet(
                 "background-color: rgba(8, 42, 54, 210); border: 1px solid #0AC8B9; "
-                "border-radius: 2px; padding: 2px 6px; color: #A5F3FC; font-size: 10px; font-weight: bold;"
+                "border-radius: 5px; padding: 2px 6px; color: #A5F3FC; font-size: 10px; font-weight: bold;"
             )
             lay.addWidget(sp_lbl)
         elif item.uncertain:
-            u_lbl = QLabel("◇ 按 F2 重扫")
-            u_lbl.setStyleSheet("border: none; background: transparent; color: #FDBA74; font-size: 11px;")
+            u_lbl = QLabel("◇ 按 F10 重扫")
+            u_lbl.setStyleSheet("border: none; background: transparent; color: #7DD3FC; font-size: 11px;")
             lay.addWidget(u_lbl)
 
-        if clean:
-            t_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2; font-weight: bold;")
         if not self._is_best:
             for label in self.findChildren(QLabel):
                 if label is wr_lbl or (clean and label is line):
                     continue
                 warning = any(c in label.styleSheet() for c in ("#FCA5A5", "#FECACA", "#DC2626"))
-                color = "#FCA5A5" if warning else "#ACBACE"
+                color = "#FCA5A5" if warning else "#94A3B8"
                 label.setStyleSheet(f"border: none; background: transparent; color: {color}; font-size: 11px;")
         if self._is_best and animate_sheen:
             anim = QVariantAnimation(self)
@@ -361,9 +385,9 @@ class _SingleBadgeCard(QFrame):
         cx = w * self._sheen_t
         band = w * 0.28
         grad = QLinearGradient(cx - band, 0.0, cx + band, h)
-        grad.setColorAt(0.0, QColor(245, 226, 184, 0))
-        grad.setColorAt(0.5, QColor(245, 226, 184, 64))
-        grad.setColorAt(1.0, QColor(245, 226, 184, 0))
+        grad.setColorAt(0.0, QColor(52, 211, 153, 0))
+        grad.setColorAt(0.5, QColor(52, 211, 153, 56))
+        grad.setColorAt(1.0, QColor(52, 211, 153, 0))
         p.fillRect(QRectF(2.0, 2.0, w - 4.0, h - 4.0), QBrush(grad))
         p.end()
 
@@ -579,18 +603,18 @@ class AugmentBadgesOverlay(QWidget):
             banner = QFrame(self)
             if is_reroll_warn:
                 banner.setStyleSheet(
-                    "QFrame { background-color: rgba(66, 36, 8, 246); "
-                    "border: 1px solid #F59E0B; border-left: 3px solid #FDE68A; border-radius: 2px; }"
+                    "QFrame { background-color: rgba(24, 20, 42, 244); "
+                    "border: 1px solid #F59E0B; border-left: 3px solid #FBBF24; border-radius: 8px; }"
                 )
             elif is_gate_saved:
                 banner.setStyleSheet(
-                    "QFrame { background-color: rgba(5, 22, 34, 218); "
-                    "border: 1px solid rgba(10, 200, 185, 130); border-left: 3px solid #09C269; border-radius: 2px; }"
+                    "QFrame { background-color: rgba(8, 26, 36, 228); "
+                    "border: 1px solid rgba(16, 185, 129, 140); border-left: 3px solid #10B981; border-radius: 8px; }"
                 )
             else:
                 banner.setStyleSheet(
-                    "QFrame { background-color: rgba(4, 28, 38, 244); "
-                    "border: 1px solid #0AC8B9; border-left: 3px solid #C8AA6E; border-radius: 2px; }"
+                    "QFrame { background-color: rgba(8, 28, 42, 244); "
+                    "border: 1px solid #0AC8B9; border-left: 3px solid #38BDF8; border-radius: 8px; }"
                 )
             max_banner_w = max(320, int(log_w * 0.72))
             max_lbl_w = max(290, max_banner_w - 28)

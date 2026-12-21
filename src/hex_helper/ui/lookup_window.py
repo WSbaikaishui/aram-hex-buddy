@@ -674,7 +674,7 @@ class LookupWindow(QWidget):
         tb.setSpacing(6)
 
         self.play_btn = HextechPlayButton("局内浮窗")
-        self.play_btn.setToolTip("点击展开 / 收起局内右侧悬浮抽屉 (F3)")
+        self.play_btn.setToolTip("点击展开 / 收起局内出装悬浮抽屉 (Alt+B)")
         self.play_btn.clicked.connect(lambda: self._on_toggle_drawer and self._on_toggle_drawer())
         tb.addWidget(self.play_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         tb.addSpacing(8)
@@ -2852,11 +2852,11 @@ class LookupWindow(QWidget):
         self.drawer_dock_combo.setToolTip(
             "选择局内浮窗收起小条默认停靠位置：顶部空白区（远离左右走位滑鼠区）或传统左右侧边"
         )
-        self.pill_click_through_chk = QCheckBox("收起小条鼠标穿透（防团战滑鼠误触，按 F3/F7 展开）")
+        self.pill_click_through_chk = QCheckBox("收起小条鼠标穿透（开启后无法点击，仅用快捷键展开）")
         self.pill_click_through_chk.setToolTip(
-            "开启后，收起状态的小条完全穿透鼠标点击与右键走位；展开后按 Shift+右键 打开菜单"
+            "默认关闭（直接左键单击顶部「出装 / 联动」小条即可展开）；如仍担心误触可勾选此项改用快捷键展开"
         )
-        self.pill_click_through_chk.setChecked(bool(getattr(self._cfg, "edge_pill_click_through", True)))
+        self.pill_click_through_chk.setChecked(bool(getattr(self._cfg, "edge_pill_click_through", False)))
         dock_row.addWidget(dock_lbl)
         dock_row.addWidget(self.drawer_dock_combo)
         dock_row.addWidget(self.pill_click_through_chk)
@@ -2952,7 +2952,7 @@ class LookupWindow(QWidget):
         common.setColumnStretch(0, 1)
         common.setColumnStretch(1, 1)
         cl.addLayout(common)
-        common_tip = QLabel("关闭「录屏/截屏显示」可自动隐藏局内浮窗；小条穿透时按 F7 展开联动详情。")
+        common_tip = QLabel("顶部「出装 / 联动」小条直接左键单击即可展开；快捷键已避开 LOL 切队友视角键（默认 Alt+B / F7）。")
         common_tip.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 11px;")
         cl.addWidget(common_tip)
         advanced = QPushButton("进阶设置 · 校准、数据、快捷键与诊断")

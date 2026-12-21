@@ -72,7 +72,7 @@ def test_manifest_mirrors_must_agree(monkeypatch):
 @pytest.mark.parametrize("success", [False, True])
 def test_verified_fallback(monkeypatch, tmp_path, success):
     def handler(req):
-        valid = req.url.host == "ghfast.top" and success
+        valid = req.url.host == "gh-proxy.com" and success
         return httpx.Response(200, content=b"good" if valid else b"evil",
                               headers={"content-disposition": "attachment; filename=bad.exe"})
 

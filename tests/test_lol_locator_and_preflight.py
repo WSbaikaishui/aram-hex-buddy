@@ -584,8 +584,16 @@ def test_run_windows_preflight_populates_config_and_report_dict(
     roundtrip = json.loads(json.dumps(d, ensure_ascii=False))
     assert len(roundtrip["items"]) == 4
 
-    # When WinRT OCR fails, all_critical_ok must be False
+    # When WinRT OCR fails but bundled PP-OCRv4 is available, preflight passes with PP-OCRv4 fallback
     monkeypatch.setattr(preflight, "check_winrt_zh_ocr", lambda: (False, "OCR missing"))
+    monkeypatch.setattr(preflight, "check_bundled_paddle_ocr", lambda: (True, "内置离线 PP-OCRv4 识卡引擎已就绪"))
+    fallback_report = preflight.run_windows_preflight(AppConfig(), data_dir, seed_dir_override=seed_dir)
+    assert fallback_report.all_critical_ok is True
+    ocr_item = fallback_report.get("winrt_ocr")
+    assert ocr_item is not None and ocr_item.ok is True and "PP-OCRv4" in ocr_item.detail
+
+    # When both WinRT OCR and bundled PP-OCRv4 fail, all_critical_ok must be False
+    monkeypatch.setattr(preflight, "check_bundled_paddle_ocr", lambda: (False, "PP-OCR missing"))
     bad_report = preflight.run_windows_preflight(AppConfig(), data_dir, seed_dir_override=seed_dir)
     assert bad_report.all_critical_ok is False
 

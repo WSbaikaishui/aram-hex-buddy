@@ -200,7 +200,7 @@ def test_hotkey_settings_dialog_record_swap_overwrite_undo_and_probe(qapp) -> No
     assert suspend_log == [True]
     btn_drawer.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, int(Qt.Key.Key_Escape), Qt.KeyboardModifier.NoModifier))
     assert not btn_drawer.is_recording
-    assert btn_drawer.key_text == "F3"
+    assert btn_drawer.key_text == "Alt+B"
     assert suspend_log == [True, False]
 
     # 2) Record F7 on toggle_drawer (collides with toggle_combo=F7) -> conflict banner + Swap!
@@ -211,7 +211,7 @@ def test_hotkey_settings_dialog_record_swap_overwrite_undo_and_probe(qapp) -> No
     assert not dlg.swap_btn.isHidden()
     dlg._resolve_swap()
     assert dlg._draft["toggle_drawer"] == "F7"
-    assert dlg._draft["toggle_combo"] == "F3"
+    assert dlg._draft["toggle_combo"] == "Alt+B"
     assert dlg.save_btn.isEnabled()
     assert dlg.conflict_banner.isHidden()
 
@@ -224,14 +224,18 @@ def test_hotkey_settings_dialog_record_swap_overwrite_undo_and_probe(qapp) -> No
     assert dlg._draft["toggle_sidebars"] == ""
     assert dlg.save_btn.isEnabled()
 
-    # 4) Record F2 on toggle_drawer (collides with force_scan=F2) -> Undo reverts to F9
+    # 4) Record F10 on toggle_drawer (collides with force_scan=F10) -> Undo reverts to F9
     btn_drawer.start_recording()
-    btn_drawer.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, int(Qt.Key.Key_F2), Qt.KeyboardModifier.NoModifier))
+    btn_drawer.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, int(Qt.Key.Key_F10), Qt.KeyboardModifier.NoModifier))
     assert not dlg.save_btn.isEnabled()
     dlg._resolve_undo()
     assert dlg._draft["toggle_drawer"] == "F9"
-    assert dlg._draft["force_scan"] == "F2"
+    assert dlg._draft["force_scan"] == "F10"
     assert dlg.save_btn.isEnabled()
+
+    # 4b) F3 triggers LoL ally-camera bare-key warning
+    rep_f3 = analyze_hotkey_conflicts({"toggle_drawer": "F3"})
+    assert "toggle_drawer" in rep_f3.lol_warnings and "队友" in rep_f3.lol_warnings["toggle_drawer"]
 
     # 5) Record OS-occupied Alt+X -> marks occupied soft warning (does not block save)
     btn_side = dlg._capture_btns["toggle_sidebars"]

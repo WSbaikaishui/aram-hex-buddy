@@ -41,9 +41,9 @@ HOTKEY_ACTION_SPECS: tuple[HotkeyActionSpec, ...] = (
     HotkeyActionSpec(
         field_name="toggle_drawer",
         label="右侧出装抽屉 · 展开 / 收起",
-        desc="展开或收起右侧边缘出装与 AI 参谋抽屉",
+        desc="展开或收起右侧边缘出装与 AI 参谋抽屉（也可直接左键单击顶部小条）",
         category="侧边栏与悬浮窗",
-        default_key="F3",
+        default_key="Alt+B",
     ),
     HotkeyActionSpec(
         field_name="toggle_combo",
@@ -64,14 +64,14 @@ HOTKEY_ACTION_SPECS: tuple[HotkeyActionSpec, ...] = (
         label="全部游戏内浮窗 · 隐藏 / 恢复",
         desc="一键临时隐藏或恢复全部游戏内悬浮层",
         category="侧边栏与悬浮窗",
-        default_key="F4",
+        default_key="Alt+H",
     ),
     HotkeyActionSpec(
         field_name="force_scan",
         label="手动重扫三选一 / 四符文卡片",
         desc="立即对当前海克斯选卡界面重新执行 OCR 与图标识别",
         category="实战识别与 AI 参谋",
-        default_key="F2",
+        default_key="F10",
     ),
     HotkeyActionSpec(
         field_name="call_coach",
@@ -115,6 +115,11 @@ RESERVED_SYSTEM_HOTKEYS: set[str] = {
 
 # Default League of Legends in-game bare keys that global RegisterHotKey would intercept during gameplay
 LOL_BARE_KEY_WARNINGS: dict[str, str] = {
+    "F1": "居中自己视角键",
+    "F2": "切队友 1 视角键",
+    "F3": "切队友 2 视角键",
+    "F4": "切队友 3 视角键",
+    "F5": "切队友 4 视角键",
     "Q": "Q 技能键",
     "W": "W 技能键",
     "E": "E 技能键",

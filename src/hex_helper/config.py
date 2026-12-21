@@ -40,9 +40,9 @@ class NormalizedRect:
 
 @dataclass
 class HotkeyConfig:
-    force_scan: str = "F2"
-    toggle_drawer: str = "F3"
-    toggle_all: str = "F4"
+    force_scan: str = "F10"
+    toggle_drawer: str = "Alt+B"
+    toggle_all: str = "Alt+H"
     call_coach: str = "F6"
     toggle_combo: str = "F7"
     calibrate_roi: str = "F8"
@@ -262,7 +262,7 @@ class AppConfig:
     lockfile_path: str = ""
     lol_install_dir: str = ""
     first_run_completed: bool = False
-    auto_peek_on_death: bool = False
+    auto_peek_on_death: bool = True
     force_all_modes: bool = False
     bridge_enabled: bool = field(default_factory=_default_bridge_enabled)
     bridge_port: int = 18421
@@ -313,7 +313,7 @@ class AppConfig:
     allow_screen_recording_overlays: bool = False
     drawer_show_build_recs: bool = True
     drawer_dock_position: str = "top"  # "top" (top empty area) | "side" (classic right/left edge)
-    edge_pill_click_through: bool = True  # Win32 mouse pass-through on collapsed pills to avoid mid-fight misclicks
+    edge_pill_click_through: bool = False  # False by default so top pills expand on left-click without needing hotkeys
     champ_select_goal_mode: str = "climb"  # "climb" | "fun"
     lobby_scout_enabled: bool = True
     rating_lookup_provider: str = "aramhex"  # "aramhex" | "aramkit" | "hexdata"
@@ -479,6 +479,8 @@ class AppConfig:
             "combo_auto_popup_on_picker",
             "allow_screen_recording_overlays",
             "drawer_show_build_recs",
+            "drawer_dock_position",
+            "edge_pill_click_through",
             "champ_select_goal_mode",
             "lobby_scout_enabled",
             "rating_lookup_provider",
@@ -550,7 +552,7 @@ class AppConfig:
         cfg.first_run_completed = bool(cfg.first_run_completed)
         dock_pos = str(getattr(cfg, "drawer_dock_position", "top") or "top").strip().lower()
         cfg.drawer_dock_position = dock_pos if dock_pos in ("top", "side") else "top"
-        cfg.edge_pill_click_through = bool(getattr(cfg, "edge_pill_click_through", True))
+        cfg.edge_pill_click_through = bool(getattr(cfg, "edge_pill_click_through", False))
         rp = str(getattr(cfg, "rating_lookup_provider", "aramhex") or "aramhex").strip().lower()
         cfg.rating_lookup_provider = rp if rp in ("aramhex", "aramkit", "hexdata") else "aramhex"
         cfg.last_rating_lookup_id = str(getattr(cfg, "last_rating_lookup_id", "") or "").strip()
@@ -689,7 +691,30 @@ def load_config(path: Path | None = None) -> AppConfig:
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            return AppConfig.from_dict(raw)
+            cfg = AppConfig.from_dict(raw)
+            # One-time migration for upgrades from <=v1.6.9 where top pills were click-through
+            # and default F2/F3/F4 hotkeys collided with LoL ally-camera keys.
+            if raw.get("first_run_completed") is True and "v1610_ux_pill_hotkey_migrated" not in cfg.acknowledged_notices:
+                changed = False
+                if cfg.hotkeys.toggle_drawer == "F3":
+                    cfg.hotkeys.toggle_drawer = "Alt+B"
+                    changed = True
+                if cfg.hotkeys.force_scan == "F2":
+                    cfg.hotkeys.force_scan = "F10"
+                    changed = True
+                if cfg.hotkeys.toggle_all == "F4":
+                    cfg.hotkeys.toggle_all = "Alt+H"
+                    changed = True
+                if cfg.edge_pill_click_through:
+                    cfg.edge_pill_click_through = False
+                    changed = True
+                cfg.acknowledged_notices.append("v1610_ux_pill_hotkey_migrated")
+                if changed:
+                    try:
+                        save_config(cfg, target)
+                    except OSError:
+                        pass
+            return cfg
     except Exception:
         pass
     return AppConfig()

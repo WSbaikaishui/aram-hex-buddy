@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib.util
 import logging
 import os
 import shutil
@@ -144,6 +145,18 @@ def check_winrt_ocr(language_tag: str = "zh-Hans-CN") -> tuple[bool, str]:
 def check_winrt_zh_ocr() -> tuple[bool, str]:
     """Verify Windows WinRT Simplified Chinese (zh-Hans-CN) OCR engine availability."""
     return check_winrt_ocr("zh-Hans-CN")
+
+
+def check_bundled_paddle_ocr() -> tuple[bool, str]:
+    """Verify local bundled PP-OCRv4 (rapidocr_onnxruntime + onnxruntime) availability."""
+    try:
+        has_rapid = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+        has_ort = importlib.util.find_spec("onnxruntime") is not None
+        if has_rapid and has_ort:
+            return True, "内置离线 PP-OCRv4 识卡引擎已就绪（无需安装 Windows 中文语言包）"
+    except Exception as exc:
+        return False, f"内置 PP-OCRv4 检测失败: {exc}"
+    return False, "未检测到内置 PP-OCRv4 运行时"
 
 
 def check_locale_ocr_readiness(client_locale: str = "zh_cn") -> dict[str, Any]:
@@ -306,7 +319,21 @@ def run_windows_preflight(
     """Run all 4 Windows dependency & environment checks and populate cfg.lockfile_path when found."""
     data_path = Path(data_dir)
     vc_ok, vc_detail = check_vcredist_x64()
-    ocr_ok, ocr_detail = check_winrt_zh_ocr()
+    winrt_ok, winrt_detail = check_winrt_zh_ocr()
+    if winrt_ok:
+        ocr_ok = True
+        ocr_detail = winrt_detail
+        ocr_hint = ""
+    else:
+        paddle_ok, paddle_detail = check_bundled_paddle_ocr()
+        if paddle_ok:
+            ocr_ok = True
+            ocr_detail = paddle_detail
+            ocr_hint = ""
+        else:
+            ocr_ok = False
+            ocr_detail = winrt_detail
+            ocr_hint = "请点击「补装中文 OCR」并在完成后重新扫描"
 
     seeded = extract_bundled_seed_cache(data_path, seed_dir_override=seed_dir_override)
     dataset_label = _find_cached_dataset_label(data_path / "cache")
@@ -348,10 +375,10 @@ def run_windows_preflight(
         ),
         PreflightItem(
             key="winrt_ocr",
-            label="Windows 中文 OCR 引擎",
+            label="中文识卡 OCR 引擎",
             ok=ocr_ok,
             detail=ocr_detail,
-            fix_hint="" if ocr_ok else "请点击「补装中文 OCR」并在完成后重新扫描",
+            fix_hint=ocr_hint,
             critical=True,
         ),
         PreflightItem(

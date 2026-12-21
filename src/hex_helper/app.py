@@ -1657,7 +1657,7 @@ class HexHelperController:
             initial_size=self.cfg.combo_drawer_size,
             initial_scale=self.cfg.combo_drawer_scale,
             dock_position=str(getattr(self.cfg, "drawer_dock_position", "top") or "top"),
-            pill_click_through=bool(getattr(self.cfg, "edge_pill_click_through", True)),
+            pill_click_through=bool(getattr(self.cfg, "edge_pill_click_through", False)),
         )
         self.combo_overlay.set_locale_store(self.store)
         self.edge_drawer = EdgeBuildDrawer(
@@ -1689,7 +1689,7 @@ class HexHelperController:
             on_open_rating_overlay=self._open_in_game_rating_overlay,
             show_build_recs=bool(getattr(self.cfg, "drawer_show_build_recs", True)),
             dock_position=str(getattr(self.cfg, "drawer_dock_position", "top") or "top"),
-            pill_click_through=bool(getattr(self.cfg, "edge_pill_click_through", True)),
+            pill_click_through=bool(getattr(self.cfg, "edge_pill_click_through", False)),
             initial_tier=self.cfg.coach_tier,
             initial_pos=self.cfg.drawer_pos,
             initial_size=self.cfg.drawer_size,
@@ -2557,7 +2557,7 @@ class HexHelperController:
 
         self._tray_act_lookup = QAction("打开速查与设置", menu)
         self._tray_act_lookup.triggered.connect(_tray_wrap("show_lookup", self._show_lookup))
-        self._tray_act_drawer = QAction("显示/切换边缘出装条 (F3)", menu)
+        self._tray_act_drawer = QAction("显示/切换边缘出装条 (Alt+B)", menu)
         self._tray_act_drawer.triggered.connect(_tray_wrap("toggle_drawer", self._toggle_drawer_from_tray))
         self._tray_act_combo = QAction("显示/切换海克斯联动浮窗 (F7)", menu)
         self._tray_act_combo.triggered.connect(_tray_wrap("toggle_combo", self._toggle_combo_from_tray))
@@ -3354,7 +3354,7 @@ class HexHelperController:
         self._sync_screen_recording_overlays(bool(getattr(cfg, "allow_screen_recording_overlays", False)))
         self._sync_drawer_build_recs(bool(getattr(cfg, "drawer_show_build_recs", True)))
         dock_pos = str(getattr(cfg, "drawer_dock_position", "top") or "top")
-        pill_ct = bool(getattr(cfg, "edge_pill_click_through", True))
+        pill_ct = bool(getattr(cfg, "edge_pill_click_through", False))
         if hasattr(self.edge_drawer, "set_dock_position"):
             self.edge_drawer.set_dock_position(dock_pos)
         if hasattr(self.edge_drawer, "set_pill_click_through"):

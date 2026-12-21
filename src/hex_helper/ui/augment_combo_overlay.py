@@ -249,9 +249,13 @@ class AugmentComboOverlay(QWidget):
         self.top_pill = QFrame()
         self.top_pill.setObjectName("ComboTopDockPill")
         self.top_pill.setFixedSize(self.TOP_PILL_W, self.TOP_PILL_H)
+        self.top_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.top_pill.setToolTip("左键单击展开海克斯联动浮窗（快捷键 F7 · 拖拽可移动）")
         self.top_pill.setStyleSheet(
-            "QFrame#ComboTopDockPill { background-color: rgba(11, 17, 32, 215); "
-            "border: 1px solid rgba(56, 189, 248, 115); border-radius: 7px; }"
+            "QFrame#ComboTopDockPill { background-color: rgba(11, 17, 32, 222); "
+            "border: 1px solid rgba(56, 189, 248, 130); border-radius: 7px; }"
+            "QFrame#ComboTopDockPill:hover { background-color: rgba(15, 23, 42, 240); "
+            "border: 1px solid rgba(125, 211, 252, 225); }"
         )
         ctp_lay = QHBoxLayout(self.top_pill)
         ctp_lay.setContentsMargins(8, 2, 7, 2)
@@ -1339,7 +1343,7 @@ class AugmentComboOverlay(QWidget):
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.RightButton:
-            if self._pill_click_through and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            if (not self._expanded) and self._pill_click_through and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 event.ignore()
                 return
             menu = QMenu(self)
@@ -1409,6 +1413,8 @@ class AugmentComboOverlay(QWidget):
             self._did_drag = False
             if not did_drag:
                 self._gesture_start_norm_rect = None
+                if not self._expanded:
+                    self._user_expand()
                 event.accept()
                 return
             screen = QGuiApplication.screenAt(self.frameGeometry().center()) or self._active_screen()

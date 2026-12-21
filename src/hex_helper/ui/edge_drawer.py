@@ -263,7 +263,7 @@ class EdgeBuildDrawer(QWidget):
 
     COLLAPSED_W = 48
     COLLAPSED_MIN_H = 184
-    TOP_PILL_W = 152
+    TOP_PILL_W = 168
     TOP_PILL_H = 26
     TOP_DOCK_X_RATIO = 0.67
     TOP_DOCK_Y_MARGIN = 4
@@ -359,7 +359,7 @@ class EdgeBuildDrawer(QWidget):
         _dock_norm = str(dock_position or "side").strip().lower()
         self._dock_position: str = "top" if _dock_norm == "top" else "side"
         self._pill_click_through: bool = bool(pill_click_through)
-        self._top_hotkey_hint: str = "F3"
+        self._top_hotkey_hint: str = "Alt+B"
         self._recent_unrecorded_augments: list[str] = []
         self._all_augment_entries: list[tuple[str, str, str, str]] = []
         self._transmute_candidates: list[tuple[str, str, str, str]] = []
@@ -589,22 +589,26 @@ class EdgeBuildDrawer(QWidget):
         pill_lay.addWidget(self.pill_expand_btn, alignment=Qt.AlignmentFlag.AlignCenter)
         root_lay.addWidget(self.pill)
 
-        # === Ultra-slim Horizontal Top-Edge Pill (for empty top space; zero left/right misclicks!) ===
+        # === Ultra-slim Horizontal Top-Edge Pill (for empty top space; single-click expands!) ===
         self.top_pill = QFrame()
         self.top_pill.setObjectName("TopDockPill")
         self.top_pill.setFixedSize(self.TOP_PILL_W, self.TOP_PILL_H)
+        self.top_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.top_pill.setToolTip("左键单击展开出装抽屉（也可按快捷键或拖拽移动）")
         self.top_pill.setStyleSheet(
-            "QFrame#TopDockPill { background-color: rgba(11, 17, 32, 215); "
-            "border: 1px solid rgba(45, 212, 191, 115); border-radius: 7px; }"
+            "QFrame#TopDockPill { background-color: rgba(11, 17, 32, 222); "
+            "border: 1px solid rgba(45, 212, 191, 130); border-radius: 7px; }"
+            "QFrame#TopDockPill:hover { background-color: rgba(15, 23, 42, 240); "
+            "border: 1px solid rgba(94, 234, 212, 225); }"
         )
         tp_lay = QHBoxLayout(self.top_pill)
         tp_lay.setContentsMargins(8, 2, 7, 2)
         tp_lay.setSpacing(5)
         self.top_pill_dot = QLabel("●")
         self.top_pill_dot.setStyleSheet("border: none; background: transparent; color: #2DD4BF; font-size: 9px;")
-        self.top_pill_lbl = QLabel("海克斯 · 待机")
+        self.top_pill_lbl = QLabel("出装 · 待机")
         self.top_pill_lbl.setStyleSheet("border: none; background: transparent; color: #F1F5F9; font-size: 11px; font-weight: bold;")
-        self.top_pill_key = QLabel("F3")
+        self.top_pill_key = QLabel("Alt+B")
         self.top_pill_key.setStyleSheet(
             "background-color: rgba(20, 184, 166, 38); border: 1px solid rgba(45, 212, 191, 120); "
             "border-radius: 4px; padding: 0px 4px; color: #5EEAD4; font-size: 9px; font-weight: bold;"
@@ -661,7 +665,7 @@ class EdgeBuildDrawer(QWidget):
         self.settings_menu_btn.clicked.connect(self._toggle_tools_row)
         self.close_btn = QPushButton("×")
         self.close_btn.setFixedSize(20, 20)
-        self.close_btn.setToolTip("隐藏悬浮窗（按 F3 重开）")
+        self.close_btn.setToolTip("隐藏悬浮窗（按 Alt+B 重开）")
         self.close_btn.setStyleSheet(
             "QPushButton { padding: 0px; font-size: 14px; color: #A09B8C; background: transparent; border: none; }"
             "QPushButton:hover { color: #F0E6D2; background: rgba(200, 170, 110, 45); }"
@@ -2962,9 +2966,9 @@ class EdgeBuildDrawer(QWidget):
         if hero and hero != "海" and gold and gold != "待机":
             txt = f"{hero} · {gold}"
         elif gold and gold != "待机":
-            txt = f"海克斯 · {gold}"
+            txt = f"出装 · {gold}"
         else:
-            txt = "海克斯 · 待机"
+            txt = "出装 · 待机"
         self.top_pill_lbl.setText(txt[:14])
 
     def set_dock_position(self, pos: str) -> None:
@@ -3044,7 +3048,7 @@ class EdgeBuildDrawer(QWidget):
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.RightButton:
-            if self._pill_click_through and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            if (not self._expanded) and self._pill_click_through and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 event.ignore()
                 return
             menu = QMenu(self)
@@ -3119,6 +3123,8 @@ class EdgeBuildDrawer(QWidget):
             self._did_drag = False
             if not did_drag:
                 self._gesture_start_norm_rect = None
+                if not self._expanded:
+                    self._user_expand()
                 event.accept()
                 return
             screen = QGuiApplication.screenAt(self.frameGeometry().center()) or self._active_screen()
@@ -3245,8 +3251,13 @@ class EdgeBuildDrawer(QWidget):
         parts.append("按住拖动位置 · 点 × 隐藏 · 右键更多选项")
         self.pill.setToolTip(" · ".join(parts))
         if hasattr(self, "top_pill_key") and self.top_pill_key is not None:
-            self._top_hotkey_hint = k_drawer or "F3"
+            self._top_hotkey_hint = k_drawer or "点此"
             self.top_pill_key.setText(self._top_hotkey_hint)
+            self.top_pill.setToolTip(
+                f"左键单击展开出装抽屉（快捷键 {k_drawer} · 拖拽可移动）"
+                if k_drawer
+                else "左键单击展开出装抽屉（拖拽可移动）"
+            )
 
     def show_overlay(self) -> None:
         if not self._expanded and self._dock_position == "top":

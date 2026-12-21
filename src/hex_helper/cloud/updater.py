@@ -267,7 +267,7 @@ def check_for_update(
 
 
 RELEASES = "https://github.com/WSbaikaishui/aram-hex-buddy/releases"
-MIRRORS = ("https://ghfast.top/", "https://gh-proxy.com/")
+MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
 
 
 def personal_version(value: str) -> tuple[int, ...]:

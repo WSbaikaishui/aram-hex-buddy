@@ -1297,7 +1297,9 @@ def test_top_dock_and_collapsed_click_through_for_edge_and_combo_overlays(
     app = QApplication.instance() or QApplication([])
     cfg = AppConfig()
     assert cfg.drawer_dock_position == "top"
-    assert cfg.edge_pill_click_through is True
+    assert cfg.edge_pill_click_through is False
+    assert cfg.auto_peek_on_death is True
+    assert cfg.hotkeys.toggle_drawer == "Alt+B"
 
     drawer_shows: list[bool] = []
     combo_shows: list[bool] = []
@@ -1347,10 +1349,75 @@ def test_top_dock_and_collapsed_click_through_for_edge_and_combo_overlays(
         combo.set_expanded(False)
         app.processEvents()
         assert combo_shows[-1] is True
+
+        # Default clickable top pill: single left-click (no drag) expands both drawer and combo
+        drawer.set_pill_click_through(False)
+        combo.set_pill_click_through(False)
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        for w in (drawer, combo):
+            assert not w.is_expanded
+            press = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(16, 12),
+                QPointF(16, 12),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            rel = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(16, 12),
+                QPointF(16, 12),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            w.mousePressEvent(press)
+            w.mouseReleaseEvent(rel)
+            app.processEvents()
+            assert w.is_expanded is True
     finally:
         drawer.close()
         combo.close()
         app.processEvents()
+
+
+def test_v1610_load_config_migrates_legacy_f3_and_unclickable_pill(tmp_path: Path) -> None:
+    import json
+    from hex_helper.config import load_config
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "first_run_completed": True,
+                "edge_pill_click_through": True,
+                "hotkeys": {
+                    "force_scan": "F2",
+                    "toggle_drawer": "F3",
+                    "toggle_all": "F4",
+                    "call_coach": "F6",
+                    "toggle_combo": "F7",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    migrated = load_config(cfg_path)
+    assert migrated.edge_pill_click_through is False
+    assert migrated.hotkeys.toggle_drawer == "Alt+B"
+    assert migrated.hotkeys.force_scan == "F10"
+    assert migrated.hotkeys.toggle_all == "Alt+H"
+    assert "v1610_ux_pill_hotkey_migrated" in migrated.acknowledged_notices
+
+    # Subsequent manual opt-in to click-through is preserved and not overwritten again
+    migrated.edge_pill_click_through = True
+    from hex_helper.config import save_config
+    save_config(migrated, cfg_path)
+    reloaded = load_config(cfg_path)
+    assert reloaded.edge_pill_click_through is True
 
 
 def test_local_elo_puzzle_snowball_cracks_hidden_history_and_merges_friend_bundle(tmp_path: Path) -> None:
