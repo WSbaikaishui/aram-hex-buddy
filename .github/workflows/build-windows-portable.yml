@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. 1.6.12-personal)"
+        description: "Release version tag (e.g. 1.6.13-personal)"
         required: false
-        default: "1.6.12-personal"
+        default: "1.6.13-personal"
   push:
     branches: ["main", "main-custom"]
     tags: ["v*"]
@@ -56,7 +56,7 @@ jobs:
           } elseif ("${{ github.ref_type }}" -eq "tag") {
             $v = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $v = "1.6.12-personal"
+            $v = "1.6.13-personal"
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 

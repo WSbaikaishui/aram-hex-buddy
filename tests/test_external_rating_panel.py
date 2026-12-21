@@ -437,3 +437,93 @@ def test_rating_encounter_tracking_and_ui_familiar_player_badges(
     finally:
         ov.close()
         reset_rating_history_store_cache()
+
+
+def test_lcu_client_extracts_friend_and_lobby_member_riot_ids() -> None:
+    from hex_helper.game.lcu_client import LcuClient
+
+    lcu = LcuClient()
+    fake_responses = {
+        "/lol-chat/v1/friends": [
+            {"gameName": "好兄弟A", "gameTag": "11111"},
+            {"gameName": "好兄弟B", "gameTag": "#22222"},
+            {"name": "老朋友C＃33333"},
+            {"name": "NoTagLegacyOnly"},
+        ],
+        "/lol-lobby/v2/lobby": {
+            "members": [
+                {"gameName": "车队队友D", "tagLine": "44444"},
+                {"summonerId": 987654, "summonerName": "PlainName"},
+            ],
+            "localMember": {"gameName": "我自己", "tagLine": "99999"},
+        },
+        "/lol-summoner/v1/summoners/987654": {
+            "riotIdGameName": "房号路人E",
+            "riotIdTagLine": "55555",
+        },
+    }
+    lcu._get_json = lambda path: fake_responses.get(path)  # type: ignore[method-assign]
+
+    friends = lcu.get_friend_riot_ids()
+    assert friends == {"好兄弟A#11111", "好兄弟B#22222", "老朋友C#33333"}
+
+    lobby_members = lcu.get_lobby_member_riot_ids()
+    assert lobby_members == {"车队队友D#44444", "房号路人E#55555", "我自己#99999"}
+
+
+def test_rating_encounters_exclude_friends_and_premades_while_keeping_score_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
+    reset_rating_history_store_cache()
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    ov = InGameRatingOverlay(initial_provider="aramhex")
+    try:
+        ov.set_current_riot_id("我#10001")
+        # Friend & premade teammate excluded from "遇到过", stranger NOT excluded
+        ov.set_excluded_encounter_ids(["好兄弟#20001", "车队队友#20002"])
+
+        # Match 1
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("亚索·好兄弟", "好兄弟#20001"), ("盖伦·车队队友", "车队队友#20002")],
+            enemies=[("拉克丝·路人甲", "路人甲#30001")],
+            match_key="gid:7701",
+        )
+        # Friend's hidden MMR score still caches and renders normally
+        ov.panel._set_cached_badge("aramhex", "好兄弟#20001", "2520", band="高分")
+        ov.panel._set_cached_badge("aramhex", "路人甲#30001", "2410", band="高分")
+
+        # Match 2 with the exact same friend, premade, and stranger
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("金克丝·好兄弟", "好兄弟#20001"), ("锤石·车队队友", "车队队友#20002")],
+            enemies=[("劫·路人甲", "路人甲#30001")],
+            match_key="gid:7702",
+        )
+        # Friend shows score badge ONLY (never "遇1"), premade shows no "遇", stranger shows "2410·遇1"
+        friend_txt = ov.panel._chip_meta["好兄弟#20001"][0].text()
+        premade_txt = ov.panel._chip_meta["车队队友#20002"][0].text()
+        stranger_txt = ov.panel._chip_meta["路人甲#30001"][0].text()
+        assert "2520" in friend_txt and "遇" not in friend_txt
+        assert "遇" not in premade_txt
+        assert "2410·遇1" in stranger_txt
+
+        # Banner lists ONLY the stranger, never the friend or premade
+        banner = ov.panel.encounter_banner_lbl.text()
+        assert ov.panel.encounter_banner_lbl.isHidden() is False
+        assert "路人甲" in banner
+        assert "好兄弟" not in banner
+        assert "车队队友" not in banner
+
+        # If 路人甲 is later added as a friend (or friend list loads late), banner & badge disappear immediately
+        ov.set_excluded_encounter_ids(["好兄弟#20001", "车队队友#20002", "路人甲#30001"])
+        assert ov.panel.encounter_banner_lbl.isHidden() is True
+        assert "遇" not in ov.panel._chip_meta["路人甲#30001"][0].text()
+        assert "2410" in ov.panel._chip_meta["路人甲#30001"][0].text()
+        app.processEvents()
+    finally:
+        ov.close()
+        reset_rating_history_store_cache()

@@ -3327,6 +3327,10 @@ class LookupWindow(QWidget):
             viewing_web = self.pages.currentIndex() == 4 and self._scout_submode == "web"
             self.rating_web_panel.set_current_riot_id(clean, auto_load_if_visible=viewing_web)
 
+    def set_excluded_encounter_ids(self, riot_ids) -> None:
+        if self.rating_web_panel is not None:
+            self.rating_web_panel.set_excluded_encounter_ids(riot_ids)
+
     def open_embedded_rating_for(self, riot_id: str = "", *, provider: str | None = None) -> None:
         """Jump to the embedded full-server hidden MMR tab and directly load the given Riot ID."""
         if self.pages.currentIndex() != 4:

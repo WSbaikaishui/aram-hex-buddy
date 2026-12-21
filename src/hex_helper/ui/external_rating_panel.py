@@ -16,7 +16,7 @@ import webbrowser
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote
 
 from PySide6.QtCore import QPoint, QRect, Qt, QTimer, QUrl
@@ -108,6 +108,17 @@ def _local_today_str(today: str | None = None) -> str:
     if today and str(today).strip():
         return str(today).strip()
     return time.strftime("%Y-%m-%d")
+
+
+def _normalize_excluded_set(riot_ids: Iterable[str] | None) -> frozenset[str]:
+    if not riot_ids:
+        return frozenset()
+    out: set[str] = set()
+    for raw in riot_ids:
+        cid, gn, tl = normalize_riot_id(raw)
+        if gn and tl:
+            out.add(cid.casefold())
+    return frozenset(out)
 
 
 def _extract_champ_from_label(label: str, canonical_riot_id: str) -> str:
@@ -272,13 +283,16 @@ class RatingHistoryStore:
         enemies: list[tuple[str, str]],
         *,
         self_riot_id: str = "",
+        excluded_riot_ids: Iterable[str] | None = None,
         today: str | None = None,
     ) -> int:
-        """Record non-self players met in a distinct match (strictly idempotent per match_key)."""
+        """Record non-self, non-friend/premade players met in a distinct match (idempotent per match_key)."""
         mk = str(match_key or "").strip()
         if not mk:
             return 0
         self_cid, _, _ = normalize_riot_id(self_riot_id)
+        self_cf = self_cid.casefold() if self_cid else ""
+        excluded_cf = _normalize_excluded_set(excluded_riot_ids)
         day = _local_today_str(today)
         now_ts = int(time.time())
         recorded = 0
@@ -290,7 +304,8 @@ class RatingHistoryStore:
             for side, group in (("ally", allies), ("enemy", enemies)):
                 for label, raw_rid in group or ():
                     cid, gn, tl = normalize_riot_id(raw_rid)
-                    if not (gn and tl) or cid == self_cid or cid in seen_in_call:
+                    cid_cf = cid.casefold()
+                    if not (gn and tl) or cid_cf == self_cf or cid_cf in excluded_cf or cid in seen_in_call:
                         continue
                     seen_in_call.add(cid)
                     champ = _extract_champ_from_label(label, cid)
@@ -340,13 +355,17 @@ class RatingHistoryStore:
         *,
         current_match_key: str = "",
         self_riot_id: str = "",
+        excluded_riot_ids: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Return prior-match encounter info if this player was met before the current match."""
+        """Return prior-match encounter info if this stranger was met before the current match."""
         cid, gn, tl = normalize_riot_id(riot_id)
         if not (gn and tl):
             return None
+        cid_cf = cid.casefold()
         self_cid, _, _ = normalize_riot_id(self_riot_id)
-        if self_cid and cid == self_cid:
+        if self_cid and cid_cf == self_cid.casefold():
+            return None
+        if excluded_riot_ids and cid_cf in _normalize_excluded_set(excluded_riot_ids):
             return None
         mk = str(current_match_key or "").strip()
         with self._lock:
@@ -557,6 +576,7 @@ class EmbeddedRatingPanel(QWidget):
         self._chip_meta: dict[str, tuple[QPushButton, str, str]] = {}
         self._lobby_order: list[str] = []
         self._current_match_key: str = ""
+        self._excluded_encounter_ids: frozenset[str] = frozenset()
         self._slow_scan_active: bool = False
         self._slow_scan_queue: list[str] = []
         self._slow_scan_total: int = 0
@@ -919,6 +939,7 @@ class EmbeddedRatingPanel(QWidget):
             riot_id,
             current_match_key=self._current_match_key,
             self_riot_id=self._current_self_riot_id,
+            excluded_riot_ids=self._excluded_encounter_ids,
         )
         parts = [base_short]
         if badge_text:
@@ -965,6 +986,7 @@ class EmbeddedRatingPanel(QWidget):
                 rid,
                 current_match_key=self._current_match_key,
                 self_riot_id=self._current_self_riot_id,
+                excluded_riot_ids=self._excluded_encounter_ids,
             )
             if prior is None:
                 continue
@@ -1181,6 +1203,22 @@ class EmbeddedRatingPanel(QWidget):
             return
         self.stop_slow_scan(reason=f"本局慢查完成 ({self._slow_scan_done}/{self._slow_scan_total})")
 
+    def set_excluded_encounter_ids(self, riot_ids: Iterable[str]) -> None:
+        """Exclude local LCU friends & premade lobby members from '遇到过' badges (score lookup stays unaffected)."""
+        normalized: set[str] = set()
+        for raw in riot_ids or ():
+            cid, gn, tl = normalize_riot_id(raw)
+            if gn and tl:
+                normalized.add(cid)
+        new_set = frozenset(normalized)
+        if new_set == self._excluded_encounter_ids:
+            return
+        self._excluded_encounter_ids = new_set
+        if self._chip_meta:
+            for rid in list(self._chip_meta.keys()):
+                self._apply_chip_badge(rid, self._get_cached_badge(self._provider, rid))
+            self._refresh_encounter_banner()
+
     def set_current_riot_id(self, riot_id: str, *, auto_load_if_visible: bool = True) -> None:
         """Update the locally detected LCU Riot ID; auto-loads if user hasn't queried someone else."""
         canonical, game_name, tag_line = normalize_riot_id(riot_id)
@@ -1277,6 +1315,7 @@ class EmbeddedRatingPanel(QWidget):
                 players,
                 [],
                 self_riot_id=self._current_self_riot_id,
+                excluded_riot_ids=self._excluded_encounter_ids,
             )
         self._clear_quick_players()
         added = self._add_player_chip_row(
@@ -1305,6 +1344,7 @@ class EmbeddedRatingPanel(QWidget):
                 allies,
                 enemies,
                 self_riot_id=self._current_self_riot_id,
+                excluded_riot_ids=self._excluded_encounter_ids,
             )
         self._clear_quick_players()
         n1 = self._add_player_chip_row(
@@ -1643,6 +1683,9 @@ class InGameRatingOverlay(QWidget):
 
     def set_current_riot_id(self, riot_id: str) -> None:
         self.panel.set_current_riot_id(riot_id, auto_load_if_visible=self.isVisible())
+
+    def set_excluded_encounter_ids(self, riot_ids: Iterable[str]) -> None:
+        self.panel.set_excluded_encounter_ids(riot_ids)
 
     def _position_on_screen(self) -> None:
         if self._user_moved:

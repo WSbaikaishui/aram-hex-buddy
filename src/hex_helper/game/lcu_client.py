@@ -131,6 +131,34 @@ def _empty_eog_snapshot(eog_source: str = "none") -> dict[str, Any]:
     return EogMatchSnapshot(eog_source=eog_source).to_dict()
 
 
+def _extract_riot_id_from_lcu_entry(payload: dict[str, Any] | None) -> str:
+    """Extract canonical 'GameName#TagLine' from LCU chat/friend/lobby/summoner payloads."""
+    if not isinstance(payload, dict):
+        return ""
+    game_name = str(
+        payload.get("gameName")
+        or payload.get("riotIdGameName")
+        or ""
+    ).strip()
+    tag_line = str(
+        payload.get("gameTag")
+        or payload.get("tagLine")
+        or payload.get("riotIdTagLine")
+        or ""
+    ).strip().lstrip("#").strip()
+    if game_name and tag_line and not game_name.lower().startswith("lcu_"):
+        return f"{game_name}#{tag_line}"
+    for key in ("riotId", "name", "summonerName", "displayName"):
+        raw = str(payload.get(key) or "").strip().replace("＃", "#")
+        if "#" in raw and not raw.lower().startswith("lcu_"):
+            left, right = raw.split("#", 1)
+            gn = left.strip()
+            tl = right.strip().lstrip("#").strip()
+            if gn and tl:
+                return f"{gn}#{tl}"
+    return ""
+
+
 def _extract_local_player_name(payload: dict[str, Any] | None) -> str:
     """Extract local summoner/Riot display name for offline recap cards only (never sent to cloud)."""
     if not isinstance(payload, dict):
@@ -337,6 +365,55 @@ class LcuClient:
         """Read-only GET of /lol-summoner/v1/current-summoner returning local display name (never sent to cloud)."""
         raw = self._get_json("/lol-summoner/v1/current-summoner")
         return _extract_local_player_name(raw if isinstance(raw, dict) else None)
+
+    def get_friend_riot_ids(self) -> set[str]:
+        """Read-only GET of /lol-chat/v1/friends returning local friend Riot IDs (strictly local, never uploaded)."""
+        raw = self._get_json("/lol-chat/v1/friends")
+        if not isinstance(raw, list):
+            return set()
+        out: set[str] = set()
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            rid = _extract_riot_id_from_lcu_entry(entry)
+            if rid:
+                out.add(rid)
+        return out
+
+    def get_lobby_member_riot_ids(self) -> set[str]:
+        """Read-only GET of /lol-lobby/v2/lobby returning current premade party Riot IDs."""
+        raw = self._get_json("/lol-lobby/v2/lobby")
+        if not isinstance(raw, dict):
+            return set()
+        entries: list[dict[str, Any]] = []
+        members = raw.get("members")
+        if isinstance(members, list):
+            entries.extend(m for m in members if isinstance(m, dict))
+        local_member = raw.get("localMember")
+        if isinstance(local_member, dict):
+            entries.append(local_member)
+        if not entries:
+            return set()
+        cache: dict[int, str] = getattr(self, "_lobby_summoner_rid_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._lobby_summoner_rid_cache = cache
+        out: set[str] = set()
+        for entry in entries:
+            rid = _extract_riot_id_from_lcu_entry(entry)
+            if not rid:
+                sid = _safe_int(entry.get("summonerId"), 0)
+                if sid > 0:
+                    if sid in cache:
+                        rid = cache[sid]
+                    else:
+                        summ = self.get_summoner_by_id(sid)
+                        rid = _extract_riot_id_from_lcu_entry(summ)
+                        if rid:
+                            cache[sid] = rid
+            if rid:
+                out.add(rid)
+        return out
 
     def get_gameflow_game_id(self) -> tuple[int, int]:
         """Read-only lookup of (game_id, queue_id) from /lol-gameflow/v1/session gameData."""

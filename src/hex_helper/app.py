@@ -5991,6 +5991,48 @@ class HexHelperController:
         last_degraded_enemy_count: int = -1
         last_detected_riot_id: str = ""
         last_riot_id_probe_mono: float = 0.0
+        last_friends_probe_mono: float = -999.0
+        last_lobby_members_probe_mono: float = -999.0
+        cached_friend_rids: set[str] = set()
+        cached_premade_rids: set[str] = set()
+        last_emitted_excluded_rids: frozenset[str] = frozenset()
+
+        def _probe_excluded_rids_locked(cur_phase: str, *, allow_lobby_clear: bool = False) -> None:
+            nonlocal last_friends_probe_mono, last_lobby_members_probe_mono
+            nonlocal cached_friend_rids, cached_premade_rids, last_emitted_excluded_rids
+            now_m = time.monotonic()
+            friend_interval = 90.0 if cached_friend_rids else 10.0
+            if (now_m - last_friends_probe_mono) >= friend_interval:
+                last_friends_probe_mono = now_m
+                get_friends = getattr(self.lcu, "get_friend_riot_ids", None)
+                if callable(get_friends):
+                    try:
+                        fr = set(get_friends() or ())
+                        if fr:
+                            cached_friend_rids = fr
+                    except Exception:
+                        pass
+
+            in_pregame_lobby = cur_phase in ("Lobby", "Matchmaking", "ReadyCheck", "ChampSelect")
+            if in_pregame_lobby and (now_m - last_lobby_members_probe_mono) >= 5.0:
+                last_lobby_members_probe_mono = now_m
+                get_lobby_rids = getattr(self.lcu, "get_lobby_member_riot_ids", None)
+                if callable(get_lobby_rids):
+                    try:
+                        lm = set(get_lobby_rids() or ())
+                        if lm:
+                            cached_premade_rids = lm
+                    except Exception:
+                        pass
+            elif allow_lobby_clear and cur_phase == "None":
+                cached_premade_rids = set()
+
+            combined = frozenset(cached_friend_rids | cached_premade_rids)
+            if combined != last_emitted_excluded_rids:
+                last_emitted_excluded_rids = combined
+                self.ui_invoker.invoke.emit(
+                    lambda exc_ids=combined: self._apply_excluded_encounter_ids(exc_ids)
+                )
 
         def _resolve_hero_names(cid_str: str) -> tuple[str, str]:
             hero = self.store.get_hero(cid_str)
@@ -6015,6 +6057,9 @@ class HexHelperController:
                     lcu_fallback_started_mono = 0.0
                     fallback_logged = False
                     last_degraded_enemy_count = -1
+                    if not cached_friend_rids and (time.monotonic() - last_friends_probe_mono) >= 20.0:
+                        with self._get_lcu_lock():
+                            _probe_excluded_rids_locked("InProgress", allow_lobby_clear=False)
                     self.ui_invoker.invoke.emit(lambda s=live_snap: self._apply_live_snapshot(s, degraded_2999=False))
                     self._stop_event.wait(1.0)
                     continue
@@ -6022,6 +6067,7 @@ class HexHelperController:
                 with self._get_lcu_lock():
                     phase, cs = self.lcu.poll()
                     if phase:
+                        _probe_excluded_rids_locked(phase, allow_lobby_clear=True)
                         now_rid_mono = time.monotonic()
                         probe_interval = 60.0 if last_detected_riot_id else 8.0
                         if (now_rid_mono - last_riot_id_probe_mono) >= probe_interval:
@@ -8573,6 +8619,17 @@ class HexHelperController:
         rov = getattr(self, "rating_overlay", None)
         if rov is not None and hasattr(rov, "set_current_riot_id"):
             rov.set_current_riot_id(clean)
+
+    def _apply_excluded_encounter_ids(self, excluded_ids: frozenset[str] | set[str]) -> None:
+        """Push local LCU friend & premade Riot IDs so '遇到过' only flags random strangers."""
+        frozen = frozenset(str(x).strip() for x in (excluded_ids or ()) if x)
+        self._excluded_encounter_riot_ids = frozen
+        lw = getattr(self, "lookup_window", None)
+        if lw is not None and hasattr(lw, "set_excluded_encounter_ids"):
+            lw.set_excluded_encounter_ids(frozen)
+        rov = getattr(self, "rating_overlay", None)
+        if rov is not None and hasattr(rov, "set_excluded_encounter_ids"):
+            rov.set_excluded_encounter_ids(frozen)
 
     def _on_in_game_rating_prefs_changed(self, provider: str, riot_id: str) -> None:
         self.cfg.rating_lookup_provider = provider
