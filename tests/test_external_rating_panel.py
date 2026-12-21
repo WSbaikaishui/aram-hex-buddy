@@ -182,6 +182,17 @@ def test_lookup_window_hidden_mmr_tab_defaults_to_embedded_direct_load(
         win.set_lobby_scout(snap, source="champ_select")
         assert len(win.rating_web_panel._quick_player_buttons) == 1
 
+        # Empty LCU LobbyScout failure (snap=None) must NEVER wipe out already-populated live 10-player rows
+        win.rating_web_panel.set_lobby_teams(
+            [("提莫·我", "我#10001")],
+            [("拉克丝·敌", "拉克丝#99999")],
+            match_key="gid:8888",
+        )
+        assert len(win.rating_web_panel._board_rows) == 2
+        win.set_lobby_scout(None, source="live", match_key="gid:8888")
+        assert len(win.rating_web_panel._board_rows) == 2
+        assert len(win.rating_web_panel._quick_player_buttons) == 2
+
         # Clicking open_embedded_rating_for jumps directly to embedded view and loads that player
         win._switch_scout_submode("radar")
         assert win.scout_subpages.currentIndex() == 1

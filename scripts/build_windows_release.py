@@ -565,8 +565,8 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
         public = {
             "version": args.version,
             "changelog": os.environ.get("HEX_RELEASE_NOTES") or (
-                "外站隐藏分全面重做为「十人全服隐藏分总览」：进局自动在后台按 11.5 秒/人温和查完本局全部 10 位玩家（我方 5 人 vs 敌方 5 人同屏展示分数、分段、前%、30 天局数与均分差），收起窗口后台继续查完不中断，不再反复刷单个网页；当日内本地持久化去重缓存（好友/开黑车队当天后续对局 0 秒直出、只查新对手），遇限流自动停止；同时保留「单人网页详情」按需切 AramHex / ARAMKit / Hexdata，并修复一处出装路径 complete_count 报错。"
-                if args.version == "1.6.14-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
+                "修复外站十人隐藏分总览两处关键问题：1）修复本地 LCU 雷达返回空结果时把 127.0.0.1:2999 刚加载好的 10 名玩家清空的 Bug；2）无论是否切屏（Alt-Tab）或开局 90 秒后重开软件，都会立即同步本局 10 人并在后台温和自动查完全员隐藏分。"
+                if args.version == "1.6.15-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
             ),
             "artifacts": {
                 key: {"name": Path(str(meta["path"])).name, "size": meta["bytes"], "sha256": meta["sha256"]}

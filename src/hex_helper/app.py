@@ -8454,7 +8454,7 @@ class HexHelperController:
                         drawer.set_lobby_scout(snap, game_time_s=0.0)
                     self._sync_rating_overlay_teams(snap)
                     self._maybe_auto_show_in_game_rating(
-                        phase_hint="读条界面 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
+                        phase_hint="读条界面 · 后台自动逐个查完 10 人（当日同人不重查，开打自动收起）",
                         game_time_s=0.0,
                     )
                 else:
@@ -8488,7 +8488,7 @@ class HexHelperController:
         self._sync_rating_overlay_teams(snap)
         if game_time_s < 90.0:
             self._maybe_auto_show_in_game_rating(
-                phase_hint="开局泉水 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
+                phase_hint="开局泉水 · 后台自动逐个查完 10 人（收起后继续查，开打自动收起）",
                 game_time_s=game_time_s,
             )
         lw = getattr(self, "lookup_window", None)
@@ -8677,6 +8677,8 @@ class HexHelperController:
                         short_name = rid.split("#", 1)[0]
                         lbl = f"{c_name}·{short_name}" if c_name else short_name
                         dst.append((lbl, rid))
+        if not ally_chips and not enemy_chips:
+            return
         rov.sync_lobby_teams(ally_chips, enemy_chips, match_key=self._current_rating_match_key())
 
     def _sync_rating_teams_from_live(self, live_snap: LiveMatchSnapshot) -> None:
@@ -9403,6 +9405,8 @@ class HexHelperController:
                     self.rating_overlay.set_target_screen(game_scr)
         game_fg = True if game_rect is None else self._is_game_or_overlay_foreground(game_rect.hwnd)
         cur_game_t = float(live_snap.game_time or 0.0)
+        # Always sync 10 players & kick off gentle background AramHex lookup regardless of Alt-Tab or game time
+        self._sync_rating_teams_from_live(live_snap)
         if not self._overlays_hidden_by_user and game_fg:
             drawer_hidden = bool(getattr(self, "_drawer_hidden_by_user", False))
             if not drawer_hidden:
@@ -9415,11 +9419,10 @@ class HexHelperController:
                     self._mark_overlay_open("edge_drawer", "auto_match_start")
                     self.edge_drawer.show_overlay()
             if cur_game_t < 90.0:
-                self._sync_rating_teams_from_live(live_snap)
                 if getattr(self, "rating_overlay", None) is not None:
                     self.rating_overlay.restore_after_game_focus()
                 self._maybe_auto_show_in_game_rating(
-                    phase_hint="开局泉水 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
+                    phase_hint="开局泉水 · 后台自动逐个查完 10 人（收起后继续查，开打自动收起）",
                     game_time_s=cur_game_t,
                 )
             elif getattr(self, "rating_overlay", None) is not None:
@@ -9840,6 +9843,7 @@ class HexHelperController:
                 self._loading_scout_key = ""
                 self._loading_scout_retries = 0
                 self._pregame_lobby_scout = None
+                self._last_live_rating_chips_sig = None
                 if getattr(self, "rating_overlay", None) is not None:
                     self.rating_overlay.reset_for_new_match()
             if phase in ("EndOfGame", "PreEndOfGame", "Lobby", "None") and self._auto_switched_first_prismatic:
@@ -9882,6 +9886,7 @@ class HexHelperController:
                 if self.combo_overlay.isVisible():
                     self._mark_overlay_close("combo_overlay", "champ_select_enter")
                     self.combo_overlay.hide()
+                self._last_live_rating_chips_sig = None
                 if getattr(self, "rating_overlay", None) is not None:
                     self.rating_overlay.reset_for_new_match()
             last_fin_gid = int(getattr(self, "_last_finished_game_id", 0) or 0)

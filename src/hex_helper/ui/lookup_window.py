@@ -3468,7 +3468,8 @@ class LookupWindow(QWidget):
                             short_name = rid.split("#", 1)[0]
                             lbl = f"{c_name}·{short_name}" if c_name else short_name
                             dst.append((lbl, rid))
-            self.rating_web_panel.set_lobby_teams(ally_chips, enemy_chips, match_key=match_key)
+            if ally_chips or enemy_chips:
+                self.rating_web_panel.set_lobby_teams(ally_chips, enemy_chips, match_key=match_key)
         self._render_lobby_scout()
 
     def _get_scout_champion_pixmap(self, champ_id: str, size: int = 40, border_hex: str = "#38BDF8") -> QPixmap | None:

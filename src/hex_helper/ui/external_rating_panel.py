@@ -2273,6 +2273,8 @@ class EmbeddedRatingPanel(QWidget):
         match_key: str = "",
     ) -> None:
         """Populate 10-player board + detail chips and auto-start gentle background 1-by-1 AramHex lookup."""
+        if not allies and not enemies and self._lobby_order:
+            return
         self._current_match_key = str(match_key or "").strip()
         self._ally_players = list(allies or ())
         self._enemy_players = list(enemies or ())
