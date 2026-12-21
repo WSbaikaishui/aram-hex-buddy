@@ -565,8 +565,8 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
         public = {
             "version": args.version,
             "changelog": os.environ.get("HEX_RELEASE_NOTES") or (
-                "1) 新增选人备战席「预约抢英雄」开关（默认关闭，个人版设置开启）：保护期内绝不发请求，等全局/3秒保护期一过立刻单次自动换人；2) 修复局内隐藏分窗在 Windows 显卡上偶发空白与读条切屏后不再弹出的问题，进局第 1 秒直连 2999 同步全员 10 人查分名片，并在出装抽屉顶栏与托盘新增显眼的「隐藏分」一键入口。"
-                if args.version == "1.6.11-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
+                "外站全服隐藏分新增「慢查全员（12.5 秒/人）」、当日内持久化去重缓存与「遇到过 / 老熟人」标示：进局温和逐个查全员并把分数标到名片上，当日同人自动读本地缓存不重查（重启软件也生效，省 AramHex 每日额度），遇限流自动停止；同时自动记录同局遇过的队友与对手，下次再排到会高亮紫色名片并在顶部提示遇过几次、上次是队友还是对手及所用英雄。"
+                if args.version == "1.6.12-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
             ),
             "artifacts": {
                 key: {"name": Path(str(meta["path"])).name, "size": meta["bytes"], "sha256": meta["sha256"]}

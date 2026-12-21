@@ -8398,7 +8398,7 @@ class HexHelperController:
                     lw_inner = getattr(self, "lookup_window", None)
                     if lw_inner is not None and hasattr(lw_inner, "set_lobby_scout"):
                         src = "live" if self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING) else "loading"
-                        lw_inner.set_lobby_scout(snap, source=src)
+                        lw_inner.set_lobby_scout(snap, source=src, match_key=self._current_rating_match_key())
                     drawer = getattr(self, "edge_drawer", None)
                     if drawer is not None and hasattr(drawer, "set_lobby_scout"):
                         drawer.set_lobby_scout(snap, game_time_s=0.0)
@@ -8443,7 +8443,7 @@ class HexHelperController:
             )
         lw = getattr(self, "lookup_window", None)
         if lw is not None and hasattr(lw, "set_lobby_scout"):
-            lw.set_lobby_scout(snap, source="live")
+            lw.set_lobby_scout(snap, source="live", match_key=self._current_rating_match_key())
         if getattr(self, "_devlab_active", False):
             if snap is not None:
                 ally_r = [int(c.hex_rating) for c in snap.my_team]
@@ -8548,7 +8548,8 @@ class HexHelperController:
                 self._register_scout_session_puuids(snap)
                 lw = getattr(self, "lookup_window", None)
                 if lw is not None and hasattr(lw, "set_lobby_scout"):
-                    lw.set_lobby_scout(snap, source=source, error=err)
+                    mk = self._current_rating_match_key() if source in ("loading", "live") else ""
+                    lw.set_lobby_scout(snap, source=source, error=err, match_key=mk)
 
             if not self._stop_event.is_set():
                 self.ui_invoker.invoke.emit(_apply)
@@ -8585,6 +8586,15 @@ class HexHelperController:
         if lw is not None and getattr(lw, "rating_web_panel", None) is not None:
             lw.rating_web_panel.set_provider(provider, load_now=False, emit_prefs=False)
 
+    def _current_rating_match_key(self) -> str:
+        mk = str(getattr(self, "_active_match_key", "") or "").strip()
+        if mk:
+            return mk
+        gid = int(getattr(self, "_active_game_id", 0) or getattr(self, "_last_cs_game_id", 0) or 0)
+        if gid > 0:
+            return f"gid:{gid}"
+        return ""
+
     def _sync_rating_overlay_teams(self, snap: LobbyScoutSnapshot | None) -> None:
         rov = getattr(self, "rating_overlay", None)
         if rov is None:
@@ -8606,7 +8616,7 @@ class HexHelperController:
                         short_name = rid.split("#", 1)[0]
                         lbl = f"{c_name}·{short_name}" if c_name else short_name
                         dst.append((lbl, rid))
-        rov.sync_lobby_teams(ally_chips, enemy_chips)
+        rov.sync_lobby_teams(ally_chips, enemy_chips, match_key=self._current_rating_match_key())
 
     def _sync_rating_teams_from_live(self, live_snap: LiveMatchSnapshot) -> None:
         """Immediately populate own Riot ID & 10-player lookup chips from 127.0.0.1:2999 even before LCU scout."""
@@ -8630,16 +8640,17 @@ class HexHelperController:
                 dst.append((lbl, rid))
         if not ally_chips and not enemy_chips:
             return
-        sig = (tuple(ally_chips), tuple(enemy_chips))
+        mk = self._current_rating_match_key()
+        sig = (mk, tuple(ally_chips), tuple(enemy_chips))
         if sig == getattr(self, "_last_live_rating_chips_sig", None):
             return
         self._last_live_rating_chips_sig = sig
         rov = getattr(self, "rating_overlay", None)
         if rov is not None:
-            rov.sync_lobby_teams(ally_chips, enemy_chips)
+            rov.sync_lobby_teams(ally_chips, enemy_chips, match_key=mk)
         lw = getattr(self, "lookup_window", None)
         if lw is not None and getattr(lw, "rating_web_panel", None) is not None:
-            lw.rating_web_panel.set_lobby_teams(ally_chips, enemy_chips)
+            lw.rating_web_panel.set_lobby_teams(ally_chips, enemy_chips, match_key=mk)
 
     def _maybe_auto_show_in_game_rating(self, *, phase_hint: str = "", game_time_s: float = 0.0) -> None:
         rov = getattr(self, "rating_overlay", None)

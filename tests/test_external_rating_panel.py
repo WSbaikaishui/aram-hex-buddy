@@ -13,10 +13,12 @@ from hex_helper.ui.external_rating_panel import (
     DEFAULT_RATING_PROVIDER,
     EmbeddedRatingPanel,
     InGameRatingOverlay,
+    RatingHistoryStore,
     build_rating_url,
     is_webengine_supported,
     normalize_provider_key,
     normalize_riot_id,
+    reset_rating_history_store_cache,
 )
 
 
@@ -280,3 +282,158 @@ def test_in_game_rating_overlay_auto_popup_combat_autohide_and_edge_drawer_wirin
     finally:
         drawer.close()
         ov.close()
+
+
+def test_external_rating_slow_scan_paces_one_by_one_caches_scores_and_stops_on_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
+    reset_rating_history_store_cache()
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    panel = EmbeddedRatingPanel(initial_provider="aramhex")
+    try:
+        assert panel.SLOW_SCAN_INTERVAL_MS >= 12_000
+        panel.set_current_riot_id("我#10001", auto_load_if_visible=False)
+        panel.set_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("亚索·友", "友#10002")],
+            enemies=[("拉克丝·敌", "敌#10003")],
+            match_key="gid:5001",
+        )
+        assert not panel.slow_scan_btn.isHidden()
+
+        # Starting slow scan loads ONLY the first player (self) and schedules the next one (never all at once)
+        assert panel.start_slow_scan(auto=False) is True
+        assert panel.is_slow_scan_active is True
+        assert panel.active_riot_id == "我#10001"
+        assert panel._slow_scan_timer.isActive() is True
+
+        # Extracted visible score updates chip badge and persists to disk for same-day dedup
+        panel._on_dom_score_extracted("我#10001", "aramhex", {"score": "2450分", "band": "高分"})
+        assert "2450" in panel._chip_meta["我#10001"][0].text()
+        assert panel._get_cached_badge("aramhex", "我#10001") == "2450"
+        assert (tmp_path / RatingHistoryStore.CACHE_FILENAME).is_file()
+
+        # Step to 2nd player
+        panel._step_slow_scan()
+        assert panel.active_riot_id == "友#10002"
+
+        # Rate-limit error from page immediately halts slow-scan (no retry spam)
+        panel._on_dom_score_extracted("友#10002", "aramhex", {"err": "今日查询次数已达上限"})
+        assert panel.is_slow_scan_active is False
+        assert panel._slow_scan_timer.isActive() is False
+        assert "限流" in panel.status_lbl.text() or "上限" in panel.status_lbl.text()
+
+        # Re-starting skips already-cached player 我#10001 and starts directly from 友#10002
+        assert panel.start_slow_scan(auto=False) is True
+        assert panel.active_riot_id == "友#10002"
+
+        # Switching to Hexdata (no direct URL) stops slow-scan cleanly
+        panel.set_provider("hexdata", load_now=False)
+        assert panel.is_slow_scan_active is False
+        assert panel.slow_scan_btn.isHidden() is True
+        app.processEvents()
+    finally:
+        panel.shutdown_webview()
+        panel.close()
+        reset_rating_history_store_cache()
+
+
+def test_rating_history_store_same_day_persistence_and_next_day_expiry(tmp_path) -> None:
+    cache_path = tmp_path / "rating_score_cache.json"
+    store = RatingHistoryStore(cache_path)
+    store.set_today_score("aramhex", "提莫#12345", "2450", band="高分", today="2026-12-21")
+    assert cache_path.is_file()
+
+    # Reload from disk (simulating app restart) -> hits on same day, misses on next day
+    reloaded = RatingHistoryStore(cache_path)
+    assert reloaded.get_today_badge("aramhex", "提莫#12345", today="2026-12-21") == "2450"
+    assert reloaded.get_today_badge("aramhex", "提莫#12345", today="2026-12-22") == ""
+    # Last known score remains available for historical encounter tooltip even on next day
+    last_known = reloaded.get_last_known_score("aramhex", "提莫#12345")
+    assert last_known is not None and last_known["badge"] == "2450"
+
+
+def test_rating_encounter_tracking_and_ui_familiar_player_badges(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
+    reset_rating_history_store_cache()
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    ov = InGameRatingOverlay(initial_provider="aramhex")
+    try:
+        ov.set_current_riot_id("我#10001")
+
+        # Match 1: first time meeting everyone -> no "遇到过" banner or badge yet
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("亚索·张三", "张三#20001")],
+            enemies=[("拉克丝·李四", "李四#30001")],
+            match_key="gid:9001",
+        )
+        # Re-syncing the exact same match_key (e.g. loading -> live) must NOT double-count
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("亚索·张三", "张三#20001")],
+            enemies=[("拉克丝·李四", "李四#30001")],
+            match_key="gid:9001",
+        )
+        assert ov.panel.encounter_banner_lbl.isHidden() is True
+        assert "遇" not in ov.panel._chip_meta["张三#20001"][0].text()
+        assert "遇" not in ov.panel._chip_meta["李四#30001"][0].text()
+
+        # Cache self + 李四 scores during Match 1
+        ov.panel._set_cached_badge("aramhex", "我#10001", "2380", band="高分")
+        ov.panel._set_cached_badge("aramhex", "李四#30001", "2610", band="顶尖")
+
+        # Champ select preview before Match 2 (match_key="") immediately flags prior encounter
+        ov.panel.set_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("金克丝·李四", "李四#30001")],
+            enemies=[],
+            match_key="",
+        )
+        assert ov.panel.encounter_banner_lbl.isHidden() is False
+        assert "李四" in ov.panel.encounter_banner_lbl.text()
+        assert "遇过1次" in ov.panel.encounter_banner_lbl.text()
+        assert "对手拉克丝" in ov.panel.encounter_banner_lbl.text()
+        assert "2610分" in ov.panel.encounter_banner_lbl.text()
+        assert "2610·遇1" in ov.panel._chip_meta["李四#30001"][0].text()
+        # Self is never flagged as "遇到过"
+        assert "遇" not in ov.panel._chip_meta["我#10001"][0].text()
+
+        # Match 2 starts (gid:9002) with 李四 now as ally and a new enemy 王五
+        ov.reset_for_new_match()
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("金克丝·李四", "李四#30001")],
+            enemies=[("盖伦·王五", "王五#40001")],
+            match_key="gid:9002",
+        )
+        assert "2610·遇1" in ov.panel._chip_meta["李四#30001"][0].text()
+        assert "遇" not in ov.panel._chip_meta["王五#40001"][0].text()
+        assert "对手拉克丝" in ov.panel._chip_meta["李四#30001"][0].toolTip()
+
+        # Auto-popup in Match 2 skips already-cached 我#10001 and 李四#30001 -> loads uncached 王五#40001
+        ov.show_for_game(auto_popup=True)
+        assert ov.panel.active_riot_id == "王五#40001"
+        assert ov.panel.last_loaded_url == f"https://aramhex.com/rank/#{quote('王五#40001', safe='')}"
+
+        # Match 3 (gid:9003): 李四 now shows 遇2 with ally/enemy split in tooltip
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001")],
+            enemies=[("劫·李四", "李四#30001")],
+            match_key="gid:9003",
+        )
+        assert "2610·遇2" in ov.panel._chip_meta["李四#30001"][0].text()
+        tip = ov.panel._chip_meta["李四#30001"][0].toolTip()
+        assert "之前遇过 2 次" in tip
+        assert "队友1" in tip and "对手1" in tip
+        assert "队友金克丝" in tip
+        app.processEvents()
+    finally:
+        ov.close()
+        reset_rating_history_store_cache()
