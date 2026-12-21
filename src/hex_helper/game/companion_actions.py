@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import logging
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from hex_helper.game.lol_locator import validate_lol_install_dir
@@ -13,7 +16,12 @@ from hex_helper.data.aramhex_sync import atomic_write_bytes
 
 log = logging.getLogger(__name__)
 READY = "/lol-matchmaking/v1/ready-check"
+BENCH_SWAP_PREFIX = "/lol-champ-select/v1/session/bench/swap/"
 FILENAME = "HexHelper-Mayhem.json"
+BENCH_DROP_COOLDOWN_S = 3.05
+BENCH_MAX_SWAP_ATTEMPTS = 14
+BENCH_RETRY_BACKOFF_S = 0.90
+BENCH_ARMED_TIMEOUT_S = 20.0
 
 
 def build_item_set(store, hid: str, alias: str, band: str) -> dict | None:
@@ -93,10 +101,239 @@ def write_item_set(root: Path, alias: str, data: dict) -> Path:
 
 
 class CompanionActions:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        on_bench_target_changed: Callable[[str], None] | None = None,
+        jitter_fn: Callable[[], float] | None = None,
+    ):
         self.ready_since = None
         self.attempted = False
         self.last_set = None
+        self._lock = threading.Lock()
+        self._on_bench_target_changed = on_bench_target_changed
+        self._jitter_fn = jitter_fn or (lambda: random.uniform(0.06, 0.14))
+        self._cs_entered_at: float | None = None
+        self._cs_game_id: int = 0
+        self._bench_first_seen: dict[str, float] = {}
+        self._bench_seen_ever: set[str] = set()
+        self._bench_was_priority: set[str] = set()
+        self._bench_was_locked_global: bool = False
+        self._bench_target_id: str = ""
+        self._bench_target_name: str = ""
+        self._bench_target_armed_at: float | None = None
+        self._bench_unlock_ready_at: float | None = None
+        self._bench_attempts: int = 0
+        self._bench_next_retry_at: float = 0.0
+
+    def set_bench_target(self, hero_id: str | None, hero_name: str = "", now: float | None = None) -> str:
+        """Reserve (or cancel when empty/same) a bench champion to swap once protection expires."""
+        norm = str(hero_id or "").strip()
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if not norm or norm == self._bench_target_id:
+                changed = bool(self._bench_target_id)
+                self._clear_bench_target_locked()
+                current = ""
+            else:
+                self._bench_target_id = norm
+                self._bench_target_name = str(hero_name or "").strip() or norm
+                self._bench_target_armed_at = ts
+                self._bench_unlock_ready_at = None
+                self._bench_attempts = 0
+                self._bench_next_retry_at = 0.0
+                changed = True
+                current = norm
+        if changed and self._on_bench_target_changed is not None:
+            try:
+                self._on_bench_target_changed(current)
+            except Exception:
+                pass
+        return current
+
+    def get_bench_target(self) -> str:
+        with self._lock:
+            return self._bench_target_id
+
+    def has_bench_target(self) -> bool:
+        with self._lock:
+            return bool(self._bench_target_id)
+
+    def clear_bench_target(self) -> None:
+        with self._lock:
+            changed = bool(self._bench_target_id)
+            self._clear_bench_target_locked()
+        if changed and self._on_bench_target_changed is not None:
+            try:
+                self._on_bench_target_changed("")
+            except Exception:
+                pass
+
+    def _clear_bench_target_locked(self) -> None:
+        self._bench_target_id = ""
+        self._bench_target_name = ""
+        self._bench_target_armed_at = None
+        self._bench_unlock_ready_at = None
+        self._bench_attempts = 0
+        self._bench_next_retry_at = 0.0
+
+    def _reset_champ_select_bench_state(self) -> None:
+        with self._lock:
+            changed = bool(self._bench_target_id)
+            self._cs_entered_at = None
+            self._cs_game_id = 0
+            self._bench_first_seen.clear()
+            self._bench_seen_ever.clear()
+            self._bench_was_priority.clear()
+            self._bench_was_locked_global = False
+            self._clear_bench_target_locked()
+        if changed and self._on_bench_target_changed is not None:
+            try:
+                self._on_bench_target_changed("")
+            except Exception:
+                pass
+
+    def _tick_bench_snipe(self, phase, cs, cfg, lcu, notify, now: float) -> None:
+        if phase != "ChampSelect" or cs is None:
+            self._reset_champ_select_bench_state()
+            return
+
+        cs_gid = int(getattr(cs, "game_id", 0) or 0)
+        bench_ids = tuple(str(x) for x in (getattr(cs, "bench_hero_ids", ()) or ()) if x)
+        bench_set = set(bench_ids)
+        priority_set = {str(x) for x in (getattr(cs, "bench_priority_hero_ids", ()) or ()) if x}
+        bench_enabled = bool(getattr(cs, "bench_enabled", False))
+        timer_phase = str(getattr(cs, "timer_phase", "") or "").strip().upper()
+        my_hero = str(getattr(cs, "my_hero_id", "") or "").strip()
+
+        with self._lock:
+            switched_game = cs_gid > 0 and self._cs_game_id > 0 and cs_gid != self._cs_game_id
+            if self._cs_entered_at is None or switched_game:
+                self._cs_entered_at = now
+                self._cs_game_id = cs_gid
+                self._bench_first_seen.clear()
+                self._bench_seen_ever.clear()
+                self._bench_was_priority.clear()
+                self._bench_was_locked_global = False
+                if switched_game and self._bench_target_id:
+                    self._clear_bench_target_locked()
+            elif cs_gid > 0 and self._cs_game_id == 0:
+                self._cs_game_id = cs_gid
+
+            # Track bench arrival timestamps cleanly (pruning heroes that left bench)
+            for gone in [hid for hid in self._bench_first_seen if hid not in bench_set]:
+                self._bench_first_seen.pop(gone, None)
+            for hid in bench_ids:
+                if hid not in self._bench_first_seen:
+                    self._bench_first_seen[hid] = now
+                self._bench_seen_ever.add(hid)
+            self._bench_was_priority.update(priority_set)
+
+            global_locked = (not bench_enabled) or (bool(timer_phase) and timer_phase != "FINALIZATION")
+            if global_locked:
+                self._bench_was_locked_global = True
+
+            if not bool(getattr(cfg, "bench_snipe_enabled", False)):
+                if self._bench_target_id:
+                    self._clear_bench_target_locked()
+                    should_emit = True
+                else:
+                    should_emit = False
+                target_id = ""
+                target_name = ""
+            else:
+                should_emit = False
+                target_id = self._bench_target_id
+                target_name = self._bench_target_name or target_id
+
+        if should_emit and self._on_bench_target_changed is not None:
+            try:
+                self._on_bench_target_changed("")
+            except Exception:
+                pass
+        if not target_id:
+            return
+
+        # Already ours!
+        if my_hero and target_id == my_hero:
+            self.clear_bench_target()
+            notify(f"已拿到【{target_name}】")
+            return
+
+        # Target left bench after having been seen there -> taken by someone else
+        with self._lock:
+            seen_before = target_id in self._bench_seen_ever
+            first_seen = self._bench_first_seen.get(target_id)
+            cs_entered = self._cs_entered_at or now
+            was_prio = target_id in self._bench_was_priority
+            was_global_locked = self._bench_was_locked_global
+            armed_at = self._bench_target_armed_at or now
+
+        if target_id not in bench_set:
+            if seen_before:
+                self.clear_bench_target()
+                notify(f"【{target_name}】已被队友换走，已取消预约")
+            return
+
+        # STRICT PROTECTION GUARDS: never send a swap request while locked!
+        if global_locked:
+            return
+        if target_id in priority_set:
+            return
+
+        # Mid-select newly dropped bench hero has a 3-second cooldown unless unlocked via explicit lock transition
+        if (
+            first_seen is not None
+            and not was_prio
+            and not was_global_locked
+            and (first_seen - cs_entered) >= 1.5
+            and (now - first_seen) < BENCH_DROP_COOLDOWN_S
+        ):
+            return
+
+        with self._lock:
+            if self._bench_unlock_ready_at is None:
+                jitter = max(0.0, min(0.5, float(self._jitter_fn())))
+                self._bench_unlock_ready_at = now + jitter
+            ready_at = self._bench_unlock_ready_at
+            next_retry = self._bench_next_retry_at
+            attempts = self._bench_attempts
+
+        if now < ready_at or now < next_retry:
+            return
+
+        if attempts >= BENCH_MAX_SWAP_ATTEMPTS or (now - armed_at) > BENCH_ARMED_TIMEOUT_S:
+            self.clear_bench_target()
+            notify(f"【{target_name}】等待超时，已取消预约")
+            return
+
+        if not re.fullmatch(r"[1-9][0-9]{0,5}", target_id) or getattr(lcu, "_client", None) is None:
+            return
+
+        try:
+            resp = lcu._client.post(f"{BENCH_SWAP_PREFIX}{target_id}")
+            status = int(getattr(resp, "status_code", 200) or 200)
+            if 200 <= status < 300:
+                self.clear_bench_target()
+                notify(f"已自动换到【{target_name}】")
+                return
+            # Still cooling down or briefly busy: bounded retry with backoff, never spam
+            with self._lock:
+                self._bench_attempts += 1
+                self._bench_next_retry_at = now + BENCH_RETRY_BACKOFF_S
+                exhausted = self._bench_attempts >= BENCH_MAX_SWAP_ATTEMPTS
+            if exhausted:
+                self.clear_bench_target()
+                notify(f"未能换到【{target_name}】（可能仍在冷却或已被换走）")
+        except Exception as exc:
+            log.debug("Bench swap attempt for %s failed: %s", target_id, exc)
+            with self._lock:
+                self._bench_attempts += 1
+                self._bench_next_retry_at = now + BENCH_RETRY_BACKOFF_S
+                exhausted = self._bench_attempts >= BENCH_MAX_SWAP_ATTEMPTS
+            if exhausted:
+                self.clear_bench_target()
+                notify(f"换取【{target_name}】失败，已取消预约")
 
     def tick(self, phase, cs, cfg, lcu, store, notify, now=None):
         now = time.monotonic() if now is None else now
@@ -118,6 +355,7 @@ class CompanionActions:
                         notify("已接受本次匹配")
                     except Exception:
                         notify("自动接受失败，请手动确认匹配")
+        self._tick_bench_snipe(phase, cs, cfg, lcu, notify, now)
         if phase != "ChampSelect" or not cfg.shop_sets_enabled:
             self.last_set = None
             return

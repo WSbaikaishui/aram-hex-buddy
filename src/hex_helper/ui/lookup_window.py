@@ -2949,6 +2949,13 @@ class LookupWindow(QWidget):
             self.shop_chk.setChecked(self._cfg.shop_sets_enabled)
             self.shop_chk.setToolTip("仅海克斯大乱斗。写入 Config/Champions/英雄/Recommended/HexHelper-Mayhem.json，关闭后保留已生成方案。")
             common.addWidget(self.shop_chk, 3, 1)
+            self.bench_snipe_chk = QCheckBox("选人备战席预约抢英雄（等保护期结束自动换）")
+            self.bench_snipe_chk.setChecked(bool(getattr(self._cfg, "bench_snipe_enabled", False)))
+            self.bench_snipe_chk.setToolTip(
+                "默认关闭。开启后，在选人浮窗的备战席英雄右侧会出现「预约抢」按钮："
+                "全局/单卡保护期内绝不发请求，等保护期一过立刻自动发送一次换英雄请求（仅走大厅 LCU 接口）。"
+            )
+            common.addWidget(self.bench_snipe_chk, 4, 0, 1, 2)
         common.setColumnStretch(0, 1)
         common.setColumnStretch(1, 1)
         cl.addLayout(common)
@@ -4114,6 +4121,8 @@ class LookupWindow(QWidget):
             self._cfg.auto_accept_enabled = self.accept_chk.isChecked()
             self._cfg.auto_accept_delay_s = self.accept_delay.value()
             self._cfg.shop_sets_enabled = self.shop_chk.isChecked()
+            if hasattr(self, "bench_snipe_chk") and self.bench_snipe_chk is not None:
+                self._cfg.bench_snipe_enabled = self.bench_snipe_chk.isChecked()
         self._cfg.clean_overlay_mode = self.clean_chk.isChecked()
         self._cfg.combo_auto_popup_on_picker = not self._cfg.clean_overlay_mode
         self._cfg.picker_recognition_enabled = self.picker_chk.isChecked()

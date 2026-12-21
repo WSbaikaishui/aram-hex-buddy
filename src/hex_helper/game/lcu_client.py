@@ -205,12 +205,18 @@ def parse_champ_select_session(
                 my_hero_id = str(cid)
 
     bench_ids: list[str] = []
+    bench_priority_ids: list[str] = []
     for b in cs_payload.get("benchChampions") or []:
         if not isinstance(b, dict):
             continue
         cid = _safe_int(b.get("championId"), 0)
         if cid > 0:
-            bench_ids.append(str(cid))
+            cid_s = str(cid)
+            bench_ids.append(cid_s)
+            if bool(b.get("isPriority", False)):
+                bench_priority_ids.append(cid_s)
+
+    bench_enabled = bool(cs_payload.get("benchEnabled", False))
 
     rerolls_remaining = -1
     if "rerollsRemaining" in cs_payload and cs_payload.get("rerollsRemaining") is not None:
@@ -218,6 +224,7 @@ def parse_champ_select_session(
 
     timer = cs_payload.get("timer") if isinstance(cs_payload.get("timer"), dict) else {}
     timer_phase = str(timer.get("phase") or "").strip()
+    timer_total_ms = max(0, _safe_int(timer.get("totalTimeInPhase"), 0))
     raw_rem = timer.get("adjustedTimeLeftInPhase")
     if raw_rem is None:
         raw_rem = timer.get("timeLeftInPhase")
@@ -252,6 +259,9 @@ def parse_champ_select_session(
         game_id=resolved_game_id,
         trade_states=trade_states,
         my_skin_id=my_skin_id,
+        bench_enabled=bench_enabled,
+        bench_priority_hero_ids=tuple(bench_priority_ids),
+        timer_total_ms=timer_total_ms,
     )
 
 

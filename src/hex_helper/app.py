@@ -1633,6 +1633,12 @@ class HexHelperController:
         self._active_picker_coach_aug_advice: str = ""
         self._last_idle_dual_pass_emit_mono: float = 0.0
 
+        from hex_helper.game.companion_actions import CompanionActions
+
+        self._companion_actions = CompanionActions(
+            on_bench_target_changed=self._on_bench_target_changed,
+        )
+
         # UI suite (unified single-fire on_geometry_changed eliminates triple save_config() per resize)
         self.champ_overlay = ChampSelectOverlay(
             initial_size=self.cfg.champ_window_size,
@@ -1642,6 +1648,11 @@ class HexHelperController:
             on_closed_by_user=self._on_champ_closed_by_user,
             on_geometry_changed=self._on_overlay_geometry_changed,
             on_subcard_action=lambda card, act, meta: self._on_overlay_subcard_action("champ_select", card, act, meta),
+            on_toggle_bench_snipe=self._on_toggle_bench_snipe,
+        )
+        self.champ_overlay.set_bench_snipe_state(
+            bool(not self._commercial and getattr(self.cfg, "bench_snipe_enabled", False)),
+            "",
         )
         self.champ_overlay.set_data_band_mode(self._current_data_band_mode())
         if self.cfg.champ_window_pos and len(self.cfg.champ_window_pos) == 2:
@@ -2565,6 +2576,8 @@ class HexHelperController:
         self._tray_act_sidebars.triggered.connect(_tray_wrap("toggle_sidebars", self._toggle_sidebars_hotkey))
         self._tray_act_coach = QAction("立即呼叫 AI 参谋 (F6)", menu)
         self._tray_act_coach.triggered.connect(_tray_wrap("call_coach_f6", lambda: self.trigger_coach_request("manual_f6")))
+        self._tray_act_rating = QAction("查看全服隐藏分（局内直看）", menu)
+        self._tray_act_rating.triggered.connect(_tray_wrap("open_rating_overlay", lambda: self._open_in_game_rating_overlay("")))
         self._tray_act_cal = QAction("校准三选一区域 (F8)", menu)
         self._tray_act_cal.triggered.connect(_tray_wrap("calibrate_roi", self.open_calibrator))
         self._tray_act_hotkeys = QAction("自定义全局快捷键...", menu)
@@ -2587,6 +2600,7 @@ class HexHelperController:
             self._tray_act_combo,
             self._tray_act_sidebars,
             self._tray_act_coach,
+            self._tray_act_rating,
             self._tray_act_cal,
             self._tray_act_hotkeys,
             self._tray_act_feedback,
@@ -3363,6 +3377,12 @@ class HexHelperController:
             self.combo_overlay.set_dock_position(dock_pos)
         if hasattr(self.combo_overlay, "set_pill_click_through"):
             self.combo_overlay.set_pill_click_through(pill_ct)
+        snipe_on = bool(not self._commercial and getattr(cfg, "bench_snipe_enabled", False))
+        if not snipe_on and hasattr(self, "_companion_actions"):
+            self._companion_actions.clear_bench_target()
+        if hasattr(self.champ_overlay, "set_bench_snipe_state"):
+            cur_tid = self._companion_actions.get_bench_target() if (snipe_on and hasattr(self, "_companion_actions")) else ""
+            self.champ_overlay.set_bench_snipe_state(snipe_on, cur_tid)
         self._reload_hotkeys()
         self._refresh_coach_online_ui()
         self._refresh_diagnostics()
@@ -5937,10 +5957,29 @@ class HexHelperController:
 
         return tuple(ally_profs), tuple(enemy_profs)
 
+    def _on_toggle_bench_snipe(self, hero_id: str, hero_name: str = "") -> None:
+        if self._commercial or not bool(getattr(self.cfg, "bench_snipe_enabled", False)):
+            return
+        actions = getattr(self, "_companion_actions", None)
+        if actions is None:
+            return
+        active_id = actions.set_bench_target(hero_id, hero_name)
+        self.champ_overlay.set_bench_snipe_state(True, active_id)
+
+    def _on_bench_target_changed(self, target_hero_id: str) -> None:
+        snipe_on = bool(not self._commercial and getattr(self.cfg, "bench_snipe_enabled", False))
+        self.ui_invoker.invoke.emit(
+            lambda flag=snipe_on, tid=target_hero_id: self.champ_overlay.set_bench_snipe_state(flag, tid)
+        )
+
     def _telemetry_worker_loop(self) -> None:
         """Background daemon polling LCU and 127.0.0.1:2999 with ZERO Qt GUI main-thread blocking."""
-        from hex_helper.game.companion_actions import CompanionActions
-        actions = CompanionActions()
+        actions = getattr(self, "_companion_actions", None)
+        if actions is None:
+            from hex_helper.game.companion_actions import CompanionActions
+
+            actions = CompanionActions(on_bench_target_changed=self._on_bench_target_changed)
+            self._companion_actions = actions
 
         def notify_action(message: str) -> None:
             logger.info("Companion: %s", message)
@@ -6070,7 +6109,12 @@ class HexHelperController:
                 self.ui_invoker.invoke.emit(lambda p=phase, c=cs: self._apply_lcu_poll(p, c))
             except Exception as exc:
                 logger.debug("Telemetry worker error: %s", exc)
-            self._stop_event.wait(1.0)
+            fast_bench_poll = (
+                not self._commercial
+                and bool(getattr(self.cfg, "bench_snipe_enabled", False))
+                and actions.has_bench_target()
+            )
+            self._stop_event.wait(0.15 if fast_bench_poll else 1.0)
 
     @staticmethod
     def _compute_match_key(live_snap: LiveMatchSnapshot, hero_id: str | None) -> str:
@@ -8392,7 +8436,7 @@ class HexHelperController:
         game_time_s = float(self._last_live.game_time or 0.0) if self._last_live else 0.0
         self.edge_drawer.set_lobby_scout(snap, game_time_s=game_time_s)
         self._sync_rating_overlay_teams(snap)
-        if game_time_s < 45.0:
+        if game_time_s < 90.0:
             self._maybe_auto_show_in_game_rating(
                 phase_hint="开局泉水 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
                 game_time_s=game_time_s,
@@ -8564,16 +8608,52 @@ class HexHelperController:
                         dst.append((lbl, rid))
         rov.sync_lobby_teams(ally_chips, enemy_chips)
 
+    def _sync_rating_teams_from_live(self, live_snap: LiveMatchSnapshot) -> None:
+        """Immediately populate own Riot ID & 10-player lookup chips from 127.0.0.1:2999 even before LCU scout."""
+        if live_snap is None:
+            return
+        my_p = getattr(live_snap, "my_player", None)
+        my_rid = str(getattr(my_p, "riot_id", "") or "").strip() if my_p is not None else ""
+        if my_rid and "#" in my_rid:
+            self._apply_current_riot_id(my_rid)
+
+        ally_chips: list[tuple[str, str]] = []
+        enemy_chips: list[tuple[str, str]] = []
+        for dst, group in ((ally_chips, getattr(live_snap, "allies", ())), (enemy_chips, getattr(live_snap, "enemies", ()))):
+            for p in group or ():
+                rid = str(getattr(p, "riot_id", "") or "").strip()
+                if not rid or "#" not in rid:
+                    continue
+                c_name = str(getattr(p, "champion_name", "") or "").strip()
+                short_name = rid.split("#", 1)[0]
+                lbl = f"{c_name}·{short_name}" if c_name else short_name
+                dst.append((lbl, rid))
+        if not ally_chips and not enemy_chips:
+            return
+        sig = (tuple(ally_chips), tuple(enemy_chips))
+        if sig == getattr(self, "_last_live_rating_chips_sig", None):
+            return
+        self._last_live_rating_chips_sig = sig
+        rov = getattr(self, "rating_overlay", None)
+        if rov is not None:
+            rov.sync_lobby_teams(ally_chips, enemy_chips)
+        lw = getattr(self, "lookup_window", None)
+        if lw is not None and getattr(lw, "rating_web_panel", None) is not None:
+            lw.rating_web_panel.set_lobby_teams(ally_chips, enemy_chips)
+
     def _maybe_auto_show_in_game_rating(self, *, phase_hint: str = "", game_time_s: float = 0.0) -> None:
         rov = getattr(self, "rating_overlay", None)
         if rov is None or self._overlays_hidden_by_user:
             return
         if not bool(getattr(self.cfg, "auto_show_rating_on_game_start", True)):
             return
-        if rov.dismissed_for_match or rov.shown_for_match or float(game_time_s or 0.0) >= 45.0:
+        if rov.dismissed_for_match or rov.shown_for_match or float(game_time_s or 0.0) >= 90.0:
             return
         game_rect = find_game_window()
         if game_rect is not None:
+            # Wait until the LoL window is actually foreground; avoids permanently burning shown_for_match while Alt-Tabbed
+            if not self._is_game_or_overlay_foreground(game_rect.hwnd):
+                return
             game_scr = screen_for_physical_rect((game_rect.left, game_rect.top, game_rect.width, game_rect.height))
             if game_scr is not None:
                 rov.set_target_screen(game_scr)
@@ -9262,12 +9342,16 @@ class HexHelperController:
                 if not self.edge_drawer.isVisible():
                     self._mark_overlay_open("edge_drawer", "auto_match_start")
                     self.edge_drawer.show_overlay()
-            if cur_game_t < 45.0:
+            if cur_game_t < 90.0:
+                self._sync_rating_teams_from_live(live_snap)
+                if getattr(self, "rating_overlay", None) is not None:
+                    self.rating_overlay.restore_after_game_focus()
                 self._maybe_auto_show_in_game_rating(
                     phase_hint="开局泉水 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
                     game_time_s=cur_game_t,
                 )
             elif getattr(self, "rating_overlay", None) is not None:
+                self.rating_overlay.restore_after_game_focus()
                 self.rating_overlay.maybe_auto_hide_for_combat(cur_game_t)
             if (
                 self.cfg.combo_overlay_enabled
@@ -9289,7 +9373,7 @@ class HexHelperController:
                 self._mark_overlay_close("combo_overlay", "game_unfocused")
                 self.combo_overlay.hide()
             if getattr(self, "rating_overlay", None) is not None and self.rating_overlay.isVisible():
-                self.rating_overlay.hide()
+                self.rating_overlay.hide_for_game_unfocus()
 
         if eff.death_detected and not eff.coach_trigger and eff.death_skip_reason:
             logger.info("Skipping death_enemy_build_changed: %s", eff.death_skip_reason)
@@ -9690,6 +9774,11 @@ class HexHelperController:
                 self._restore_configured_dataset_mode()
             if phase in ("GameStart", "InProgress", "Reconnect"):
                 self._maybe_start_loading_lobby_scout()
+                if getattr(self, "_match_last_player_name", "") or getattr(self.cfg, "last_rating_lookup_id", ""):
+                    self._maybe_auto_show_in_game_rating(
+                        phase_hint="进入对局 · 自动加载隐藏分（点我方/敌方名片即查，开打自动收起）",
+                        game_time_s=0.0,
+                    )
 
         prev_sm_state = self.sm.state
         self.sm.on_lcu_poll(phase, cs)

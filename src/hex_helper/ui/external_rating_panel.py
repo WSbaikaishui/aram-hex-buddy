@@ -763,7 +763,7 @@ class InGameRatingOverlay(QWidget):
 
     DEFAULT_W = 680
     DEFAULT_H = 520
-    AUTO_HIDE_GAME_TIME_S = 50.0
+    AUTO_HIDE_GAME_TIME_S = 95.0
     USER_INTERACTION_GRACE_S = 20.0
 
     def __init__(
@@ -785,6 +785,7 @@ class InGameRatingOverlay(QWidget):
         self._auto_opened: bool = False
         self._dismissed_for_match: bool = False
         self._shown_for_match: bool = False
+        self._hidden_by_game_unfocus: bool = False
         self._last_interaction_mono: float = 0.0
 
         self.setWindowFlags(
@@ -792,8 +793,10 @@ class InGameRatingOverlay(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # Do NOT enable WA_TranslucentBackground on a top-level window hosting QWebEngineView:
+        # Windows DWM layered surfaces break Chromium GPU compositing and render blank on many GPUs.
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setStyleSheet("QWidget { background-color: #0B1120; }")
         self.resize(self.DEFAULT_W, self.DEFAULT_H)
 
         outer = QVBoxLayout(self)
@@ -882,10 +885,26 @@ class InGameRatingOverlay(QWidget):
         self._dismissed_for_match = False
         self._shown_for_match = False
         self._auto_opened = False
+        self._hidden_by_game_unfocus = False
         self._last_interaction_mono = 0.0
         self.panel.reset_manual_query_flag()
         if self.isVisible():
             self.hide()
+
+    def hide_for_game_unfocus(self) -> None:
+        """Temporarily hide when player Alt-Tabs out of LoL so it restores cleanly on return."""
+        if self.isVisible():
+            self._hidden_by_game_unfocus = True
+            self.hide()
+
+    def restore_after_game_focus(self) -> bool:
+        """Restore overlay if it was only temporarily hidden because the game lost focus."""
+        if not self._hidden_by_game_unfocus or self._dismissed_for_match:
+            return False
+        self._hidden_by_game_unfocus = False
+        show_no_activate(self, click_through=False)
+        apply_capture_exclusion(self, exclude=(not self._allow_screen_recording))
+        return True
 
     def sync_lobby_teams(
         self,
@@ -932,6 +951,7 @@ class InGameRatingOverlay(QWidget):
 
         self._position_on_screen()
         self._shown_for_match = True
+        self._hidden_by_game_unfocus = False
         self._auto_opened = bool(auto_popup)
         if not auto_popup:
             self._dismissed_for_match = False
@@ -964,6 +984,7 @@ class InGameRatingOverlay(QWidget):
     def _handle_close_clicked(self) -> None:
         self._dismissed_for_match = True
         self._auto_opened = False
+        self._hidden_by_game_unfocus = False
         self.hide()
         if self._on_closed_by_user is not None:
             try:

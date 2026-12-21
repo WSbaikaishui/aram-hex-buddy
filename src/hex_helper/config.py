@@ -307,6 +307,7 @@ class AppConfig:
     auto_accept_enabled: bool = False
     auto_accept_delay_s: int = 2
     shop_sets_enabled: bool = False
+    bench_snipe_enabled: bool = False
     clean_overlay_mode: bool = True
     picker_recognition_enabled: bool = True
     combo_auto_popup_on_picker: bool = False
@@ -499,6 +500,7 @@ class AppConfig:
         cfg.combo_overlay_enabled = bool(cfg.combo_overlay_enabled)
         cfg.auto_accept_enabled = raw.get("auto_accept_enabled") is True
         cfg.shop_sets_enabled = raw.get("shop_sets_enabled") is True
+        cfg.bench_snipe_enabled = raw.get("bench_snipe_enabled") is True
         delay = raw.get("auto_accept_delay_s")
         cfg.auto_accept_delay_s = max(0, min(8, delay)) if type(delay) is int else 2
         cfg.clean_overlay_mode = bool(cfg.clean_overlay_mode) and not cfg.combo_auto_popup_on_picker
@@ -575,6 +577,7 @@ class AppConfig:
             cfg.devlab_enabled = False
             cfg.devlab_roi_snapshots = False
             cfg.devlab_debug_log = False
+            cfg.bench_snipe_enabled = False
         else:
             if str(cfg.coach_mode) not in COACH_MODES:
                 cfg.coach_mode = "auto"

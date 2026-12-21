@@ -76,6 +76,7 @@ def test_app_config_persists_rating_lookup_prefs() -> None:
 
 def test_embedded_rating_panel_offscreen_safe_and_direct_autoload(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
@@ -130,6 +131,7 @@ def test_lookup_window_hidden_mmr_tab_defaults_to_embedded_direct_load(
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
     from hex_helper.ui.lookup_window import LookupWindow
@@ -194,6 +196,7 @@ def test_in_game_rating_overlay_auto_popup_combat_autohide_and_edge_drawer_wirin
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
     from hex_helper.ui.edge_drawer import EdgeBuildDrawer
@@ -201,6 +204,7 @@ def test_in_game_rating_overlay_auto_popup_combat_autohide_and_edge_drawer_wirin
     app = QApplication.instance() or QApplication([])
 
     ov = InGameRatingOverlay(initial_provider="aramhex")
+    assert ov.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) is False
     opened_ids: list[str] = []
     drawer = EdgeBuildDrawer(on_open_rating_overlay=lambda rid: opened_ids.append(rid))
     try:
@@ -217,12 +221,16 @@ def test_in_game_rating_overlay_auto_popup_combat_autohide_and_edge_drawer_wirin
         assert ov.shown_for_match is True
         assert ov.panel.last_loaded_url == f"https://aramhex.com/rank/#{quote('提莫#12345', safe='')}"
 
-        # Before 50s combat threshold: stays open
-        assert ov.maybe_auto_hide_for_combat(30.0) is False
+        # Before 95s combat threshold: stays open; temporary unfocus hide restores cleanly on return
+        assert ov.maybe_auto_hide_for_combat(70.0) is False
+        assert ov.isVisible() is True
+        ov.hide_for_game_unfocus()
+        assert ov.isVisible() is False
+        assert ov.restore_after_game_focus() is True
         assert ov.isVisible() is True
 
-        # At >= 50s with no recent manual click: auto-hides cleanly
-        assert ov.maybe_auto_hide_for_combat(55.0) is True
+        # At >= 95s with no recent manual click: auto-hides cleanly
+        assert ov.maybe_auto_hide_for_combat(100.0) is True
         assert ov.isVisible() is False
 
         # Manual re-open for a specific enemy stays open and resets dismiss flag
@@ -257,8 +265,10 @@ def test_in_game_rating_overlay_auto_popup_combat_autohide_and_edge_drawer_wirin
             mvp_lead_gap=350, top_enemy_card=enemy, premade_notes=("敌方双排",), degraded_count=0,
         )
         drawer.set_lobby_scout(snap, game_time_s=0.0)
-        drawer.radar_web_btn.click()
+        drawer.rating_hdr_btn.click()
         assert opened_ids == [""]
+        drawer.radar_web_btn.click()
+        assert opened_ids == ["", ""]
         drawer._toggle_radar_detail()
         # Find one of the per-row '查' buttons in radar_detail_wrap
         from PySide6.QtWidgets import QPushButton

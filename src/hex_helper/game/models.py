@@ -32,6 +32,9 @@ class ChampSelectState:
     trade_states: list[str] = field(default_factory=list)
     my_skin_id: int = 0
     team_side: str = ""
+    bench_enabled: bool = False
+    bench_priority_hero_ids: tuple[str, ...] = field(default_factory=tuple)
+    timer_total_ms: int = 0
 
 
 @dataclass(frozen=True)

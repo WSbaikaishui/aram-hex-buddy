@@ -166,3 +166,194 @@ def test_real_onnx_misaligned_titles_without_windows_ocr():
     assert [c.augment.name for c in result.cards] == names
     assert all(425 < (c.screen_box[1] + c.screen_box[3]) / 2 < 455 for c in result.cards)
     ocr.close()
+
+
+def test_parse_champ_select_bench_lock_fields():
+    from hex_helper.game.lcu_client import parse_champ_select_session
+
+    payload = {
+        "localPlayerCellId": 1,
+        "myTeam": [{"cellId": 1, "team": 1, "championId": 222}],
+        "benchEnabled": False,
+        "benchChampions": [
+            {"championId": 101, "isPriority": True},
+            {"championId": 99, "isPriority": False},
+        ],
+        "timer": {"phase": "PLANNING", "totalTimeInPhase": 10000, "adjustedTimeLeftInPhase": 7500},
+    }
+    cs = parse_champ_select_session(payload, queue_id=2400, game_mode="KIWI", is_mayhem=True)
+    assert cs.bench_enabled is False
+    assert cs.bench_hero_ids == ("101", "99")
+    assert cs.bench_priority_hero_ids == ("101",)
+    assert cs.timer_phase == "PLANNING"
+    assert cs.timer_total_ms == 10000
+    assert cs.timer_remaining_ms == 7500
+
+
+def test_bench_snipe_waits_for_global_and_priority_protection_then_swaps_once(tmp_path):
+    cfg = AppConfig.from_dict({"bench_snipe_enabled": 1})
+    assert cfg.bench_snipe_enabled is False
+    cfg.bench_snipe_enabled = True
+    save_config(cfg, tmp_path / "cfg.json")
+    assert load_config(tmp_path / "cfg.json").bench_snipe_enabled is True
+
+    changes, notices = [], []
+    actions = CompanionActions(on_bench_target_changed=changes.append, jitter_fn=lambda: 0.1)
+    lcu = Mock()
+    lcu._client = Mock()
+    lcu._client.post.return_value = SimpleNamespace(status_code=204)
+
+    # 1) Global lock active (bench_enabled=False, PLANNING): reserve target -> ZERO POSTs sent
+    cs_locked = ChampSelectState(
+        queue_id=2400,
+        game_mode="KIWI",
+        is_mayhem=True,
+        my_hero_id="222",
+        bench_hero_ids=("101", "99"),
+        bench_enabled=False,
+        bench_priority_hero_ids=("101",),
+        timer_phase="PLANNING",
+        game_id=888,
+    )
+    assert actions.set_bench_target("101", "泽拉斯", now=10.0) == "101"
+    actions.tick("ChampSelect", cs_locked, cfg, lcu, None, notices.append, now=10.5)
+    actions.tick("ChampSelect", cs_locked, cfg, lcu, None, notices.append, now=15.0)
+    assert lcu._client.post.call_count == 0
+
+    # 2) Global unlocked, but hero 101 still priority-locked -> still ZERO POSTs
+    cs_prio = ChampSelectState(
+        queue_id=2400,
+        game_mode="KIWI",
+        is_mayhem=True,
+        my_hero_id="222",
+        bench_hero_ids=("101", "99"),
+        bench_enabled=True,
+        bench_priority_hero_ids=("101",),
+        timer_phase="FINALIZATION",
+        game_id=888,
+    )
+    actions.tick("ChampSelect", cs_prio, cfg, lcu, None, notices.append, now=16.0)
+    assert lcu._client.post.call_count == 0
+
+    # 3) Protection ends -> wait jitter (0.1s), then send strictly ONE swap POST and clear reservation
+    cs_open = ChampSelectState(
+        queue_id=2400,
+        game_mode="KIWI",
+        is_mayhem=True,
+        my_hero_id="222",
+        bench_hero_ids=("101", "99"),
+        bench_enabled=True,
+        bench_priority_hero_ids=(),
+        timer_phase="FINALIZATION",
+        game_id=888,
+    )
+    actions.tick("ChampSelect", cs_open, cfg, lcu, None, notices.append, now=17.0)
+    assert lcu._client.post.call_count == 0  # waiting 0.1s human jitter
+    actions.tick("ChampSelect", cs_open, cfg, lcu, None, notices.append, now=17.12)
+    lcu._client.post.assert_called_once_with("/lol-champ-select/v1/session/bench/swap/101")
+    assert actions.get_bench_target() == ""
+    assert any("泽拉斯" in msg for msg in notices)
+    assert changes[-1] == ""
+
+
+def test_bench_snipe_mid_select_drop_respects_3s_cooldown_and_resets_on_leave():
+    cfg = AppConfig(bench_snipe_enabled=True)
+    notices = []
+    actions = CompanionActions(jitter_fn=lambda: 0.05)
+    lcu = Mock()
+    lcu._client = Mock()
+    lcu._client.post.return_value = SimpleNamespace(status_code=200)
+
+    cs_start = ChampSelectState(
+        queue_id=2400,
+        game_mode="KIWI",
+        is_mayhem=True,
+        my_hero_id="222",
+        bench_hero_ids=("99",),
+        bench_enabled=True,
+        timer_phase="FINALIZATION",
+        game_id=901,
+    )
+    actions.tick("ChampSelect", cs_start, cfg, lcu, None, notices.append, now=100.0)
+
+    # Teammate drops hero 101 at t=105.0 -> must wait 3.05s drop protection before swapping
+    cs_drop = ChampSelectState(
+        queue_id=2400,
+        game_mode="KIWI",
+        is_mayhem=True,
+        my_hero_id="222",
+        bench_hero_ids=("99", "101"),
+        bench_enabled=True,
+        timer_phase="FINALIZATION",
+        game_id=901,
+    )
+    actions.tick("ChampSelect", cs_drop, cfg, lcu, None, notices.append, now=105.0)
+    actions.set_bench_target("101", "泽拉斯", now=105.2)
+    actions.tick("ChampSelect", cs_drop, cfg, lcu, None, notices.append, now=107.9)
+    assert lcu._client.post.call_count == 0
+
+    actions.tick("ChampSelect", cs_drop, cfg, lcu, None, notices.append, now=108.1)
+    assert lcu._client.post.call_count == 0  # waiting 0.05s jitter
+    actions.tick("ChampSelect", cs_drop, cfg, lcu, None, notices.append, now=108.16)
+    lcu._client.post.assert_called_once_with("/lol-champ-select/v1/session/bench/swap/101")
+
+    # Reservation clears cleanly on leaving ChampSelect
+    actions.set_bench_target("99", "拉克丝", now=110.0)
+    assert actions.has_bench_target()
+    actions.tick("Lobby", None, cfg, lcu, None, notices.append, now=111.0)
+    assert not actions.has_bench_target()
+
+
+def test_champ_select_overlay_shows_reserve_button_only_when_enabled():
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from hex_helper.data.provider import HeroStat
+    from hex_helper.ui.champ_select_ui import ChampSelectOverlay
+
+    app = QApplication.instance() or QApplication([])
+    heroes = {
+        "222": HeroStat("222", "金克丝", "暴走萝莉", 5000, 2600, 0.52, 0.08, 10),
+        "101": HeroStat("101", "泽拉斯", "远古巫灵", 5000, 2750, 0.55, 0.07, 3),
+    }
+    fake_store = SimpleNamespace(
+        descriptor=None,
+        client_locale="zh_cn",
+        get_hero=lambda hid, **_kw: heroes.get(str(hid)),
+        get_hero_spells=lambda _hid: [],
+        get_core_builds=lambda _hid, **_kw: [],
+        display_hero_name=lambda _hid, name: name,
+        static=SimpleNamespace(icons_dir=Path("nonexistent"), ensure_icon=lambda *_a, **_kw: None),
+    )
+    cs_locked = ChampSelectState(
+        queue_id=2400,
+        game_mode="KIWI",
+        is_mayhem=True,
+        my_hero_id="222",
+        team_hero_ids=("222",),
+        bench_hero_ids=("101",),
+        bench_enabled=False,
+        timer_phase="PLANNING",
+    )
+    clicked: list[tuple[str, str]] = []
+    ov = ChampSelectOverlay(on_toggle_bench_snipe=lambda hid, nm: clicked.append((hid, nm)))
+    try:
+        # Disabled by default -> no reserve button
+        ov.update_state(cs_locked, fake_store)  # type: ignore[arg-type]
+        app.processEvents()
+        assert not any(b.text() in ("预约抢", "已预约×", "立即换") for b in ov.findChildren(QPushButton))
+
+        # Enabled -> shows 预约抢 while locked, toggles to 已预约× when reserved
+        ov.set_bench_snipe_state(True, "")
+        ov.update_state(cs_locked, fake_store)  # type: ignore[arg-type]
+        app.processEvents()
+        btns = [b for b in ov.findChildren(QPushButton) if b.text() == "预约抢"]
+        assert len(btns) == 1
+        btns[0].click()
+        assert clicked == [("101", "泽拉斯")]
+
+        ov.set_bench_snipe_state(True, "101")
+        ov.update_state(cs_locked, fake_store)  # type: ignore[arg-type]
+        app.processEvents()
+        assert any(b.text() == "已预约×" for b in ov.findChildren(QPushButton))
+    finally:
+        ov.close()
+        app.processEvents()

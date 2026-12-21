@@ -196,6 +196,7 @@ class ChampSelectOverlay(QWidget):
         on_closed_by_user: Callable[[], None] | None = None,
         on_geometry_changed: Callable[[dict[str, Any]], None] | None = None,
         on_subcard_action: Callable[[str, str, dict[str, Any]], None] | None = None,
+        on_toggle_bench_snipe: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__()
         self._on_pos_changed = on_pos_changed
@@ -205,6 +206,9 @@ class ChampSelectOverlay(QWidget):
         self._on_closed_by_user = on_closed_by_user
         self._on_geometry_changed = on_geometry_changed
         self._on_subcard_action = on_subcard_action
+        self._on_toggle_bench_snipe = on_toggle_bench_snipe
+        self._bench_snipe_enabled: bool = False
+        self._bench_snipe_target_id: str = ""
         self._gesture_start_norm_rect: list[float] | None = None
         self._goal_mode: str = "fun" if str(initial_goal_mode or "climb").strip().lower() == "fun" else "climb"
         self._applied_goal_mode_style: str = ""
@@ -749,6 +753,16 @@ class ChampSelectOverlay(QWidget):
         raw = str(mode or "all").strip().lower()
         self._data_band_mode = raw if raw in ("all", "blended", "high") else "all"
 
+    def set_bench_snipe_state(self, enabled: bool, target_hero_id: str = "") -> None:
+        """Configure whether the bench reserve button is shown and which hero is currently reserved."""
+        flag = bool(enabled)
+        tid = str(target_hero_id or "").strip() if flag else ""
+        changed = (flag != self._bench_snipe_enabled) or (tid != self._bench_snipe_target_id)
+        self._bench_snipe_enabled = flag
+        self._bench_snipe_target_id = tid
+        if changed and self._last_state is not None and self._last_store is not None and self.isVisible():
+            self.update_state(self._last_state, self._last_store, team_comp_analysis=self._last_analysis)
+
     def _sync_goal_mode_buttons(self) -> None:
         is_climb = self._goal_mode == "climb"
         self.mode_climb_btn.setChecked(is_climb)
@@ -1016,6 +1030,8 @@ class ChampSelectOverlay(QWidget):
             role_tag: str,
             *,
             is_mine: bool = False,
+            is_bench: bool = False,
+            is_bench_locked: bool = False,
             gap_badge: str = "",
             swap_delta: float | None = None,
             swap_reason: str = "",
@@ -1146,6 +1162,32 @@ class ChampSelectOverlay(QWidget):
             meta_lbl.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 10px;")
             hl.addWidget(wr_lbl)
             hl.addWidget(meta_lbl)
+            if is_bench and self._bench_snipe_enabled and self._on_toggle_bench_snipe is not None:
+                is_reserved = hid == self._bench_snipe_target_id
+                btn_txt = "已预约×" if is_reserved else ("预约抢" if is_bench_locked else "立即换")
+                snipe_btn = QPushButton(btn_txt)
+                snipe_btn.setFixedHeight(20)
+                snipe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                if is_reserved:
+                    snipe_btn.setToolTip(f"已预约【{name}】，保护期一过自动换取（点击取消）")
+                    snipe_btn.setStyleSheet(
+                        "QPushButton { background-color: rgba(16, 185, 129, 56); border: 1px solid #34D399; "
+                        "border-radius: 5px; padding: 0px 6px; color: #ECFDF5; font-size: 10px; font-weight: bold; }"
+                        "QPushButton:hover { background-color: rgba(16, 185, 129, 92); }"
+                    )
+                else:
+                    snipe_btn.setToolTip(
+                        f"保护期结束后自动帮你换取【{name}】（保护期内绝不发请求）"
+                        if is_bench_locked
+                        else f"立即换取【{name}】"
+                    )
+                    snipe_btn.setStyleSheet(
+                        "QPushButton { background-color: rgba(10, 200, 185, 34); border: 1px solid #0AC8B9; "
+                        "border-radius: 5px; padding: 0px 6px; color: #A5F3FC; font-size: 10px; font-weight: bold; }"
+                        "QPushButton:hover { background-color: rgba(10, 200, 185, 76); color: #FFFFFF; }"
+                    )
+                snipe_btn.clicked.connect(lambda _=False, h_id=hid, h_nm=name: self._on_toggle_bench_snipe(h_id, h_nm))
+                hl.addWidget(snipe_btn)
             vl.addLayout(hl)
 
             # Veteran micro-line: ARAM hidden balance modifiers + Hex Mayhem ceiling tag
@@ -1217,11 +1259,33 @@ class ChampSelectOverlay(QWidget):
 
         if bench_items:
             bench_items.sort(key=lambda it: (it[0], it[1], it[2], it[3]), reverse=True)
-            _append_widget(_make_section_hdr(f"◈ 备战席 · 可立即换取 ({len(bench_items)})", "#0AC8B9"))
+            t_phase_up = str(getattr(state, "timer_phase", "") or "").strip().upper()
+            global_locked = (not bool(getattr(state, "bench_enabled", False))) or (
+                bool(t_phase_up) and t_phase_up != "FINALIZATION"
+            )
+            prio_ids = set(getattr(state, "bench_priority_hero_ids", ()) or ())
+            if self._bench_snipe_enabled and self._bench_snipe_target_id:
+                r_hero = _get_hero(self._bench_snipe_target_id)
+                r_name = (
+                    store.display_hero_name(self._bench_snipe_target_id, r_hero.name)
+                    if (r_hero is not None and hasattr(store, "display_hero_name"))
+                    else (r_hero.name if r_hero is not None else self._bench_snipe_target_id)
+                )
+                bench_hdr_txt = f"◈ 备战席 · 已预约【{r_name}】等解禁自动换 ({len(bench_items)})"
+                bench_hdr_col = "#34D399"
+            elif self._bench_snipe_enabled and global_locked:
+                bench_hdr_txt = f"◈ 备战席 · 全局保护中（点「预约抢」解禁即换 · {len(bench_items)}）"
+                bench_hdr_col = "#38BDF8"
+            else:
+                bench_hdr_txt = f"◈ 备战席 · 可立即换取 ({len(bench_items)})"
+                bench_hdr_col = "#0AC8B9"
+            _append_widget(_make_section_hdr(bench_hdr_txt, bench_hdr_col))
             for _pg, _sd, _prio, _wr, hid, gap_badge, swap_delta, swap_reason in bench_items[:10]:
                 brow = _build_hero_row(
                     hid,
                     "备战",
+                    is_bench=True,
+                    is_bench_locked=bool(global_locked or (hid in prio_ids)),
                     gap_badge=gap_badge,
                     swap_delta=swap_delta,
                     swap_reason=swap_reason,

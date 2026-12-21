@@ -565,8 +565,8 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
         public = {
             "version": args.version,
             "changelog": os.environ.get("HEX_RELEASE_NOTES") or (
-                "修复未装中文语言包电脑的 OCR 自检红叉（自动识别内置离线 PP-OCRv4）；选海克斯推荐卡改用暗黑翠绿/青蓝玻璃配色告别土黄底色；修复顶部出装/联动小条点不开的问题（默认左键单击展开 + 阵亡自动展开出装）；默认快捷键改用 Alt+B/F10/Alt+H 避开 LOL 切队友视角键；优化国内镜像更新线路。"
-                if args.version == "1.6.10-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
+                "1) 新增选人备战席「预约抢英雄」开关（默认关闭，个人版设置开启）：保护期内绝不发请求，等全局/3秒保护期一过立刻单次自动换人；2) 修复局内隐藏分窗在 Windows 显卡上偶发空白与读条切屏后不再弹出的问题，进局第 1 秒直连 2999 同步全员 10 人查分名片，并在出装抽屉顶栏与托盘新增显眼的「隐藏分」一键入口。"
+                if args.version == "1.6.11-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
             ),
             "artifacts": {
                 key: {"name": Path(str(meta["path"])).name, "size": meta["bytes"], "sha256": meta["sha256"]}

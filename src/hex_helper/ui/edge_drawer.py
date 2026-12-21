@@ -652,6 +652,18 @@ class EdgeBuildDrawer(QWidget):
         self.coach_btn.setMinimumWidth(36)
         self.coach_btn.setToolTip("立即呼叫 AI 参谋刷新 (F6)")
         self.coach_btn.clicked.connect(self._handle_call_coach)
+        self.rating_hdr_btn = QPushButton("隐藏分")
+        self.rating_hdr_btn.setFixedHeight(22)
+        self.rating_hdr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rating_hdr_btn.setToolTip("打开局内全服隐藏分悬浮窗（免切屏查 10 人）")
+        self.rating_hdr_btn.setStyleSheet(
+            "QPushButton { padding: 0px 7px; font-size: 10px; font-weight: bold; "
+            "color: #CCFBF1; background-color: rgba(13, 148, 136, 70); "
+            "border: 1px solid rgba(45, 212, 191, 165); border-radius: 5px; }"
+            "QPushButton:hover { background-color: rgba(20, 184, 166, 125); color: #FFFFFF; }"
+        )
+        self.rating_hdr_btn.clicked.connect(self._on_radar_web_lookup_clicked)
+        self.rating_hdr_btn.setVisible(self._on_open_rating_overlay is not None)
         self.collapse_btn = HextechActionButton("收起", variant="gold", height=24)
         self.collapse_btn.setMinimumWidth(40)
         self.collapse_btn.clicked.connect(self._user_collapse)
@@ -677,6 +689,7 @@ class EdgeBuildDrawer(QWidget):
         hdr.addWidget(self.gold_lbl)
         hdr.addWidget(self.mode_badge_lbl)
         hdr.addStretch(1)
+        hdr.addWidget(self.rating_hdr_btn)
         hdr.addWidget(self.collapse_btn)
         hdr.addWidget(self.settings_menu_btn)
         hdr.addWidget(self.close_btn)
