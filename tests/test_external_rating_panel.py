@@ -10,6 +10,7 @@ import pytest
 from hex_helper.config import AppConfig
 from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard, _extract_riot_id
 from hex_helper.ui.external_rating_panel import (
+    AramHexBatchFetcher,
     DEFAULT_RATING_PROVIDER,
     EmbeddedRatingPanel,
     InGameRatingOverlay,
@@ -284,61 +285,134 @@ def test_in_game_rating_overlay_auto_popup_combat_autohide_and_edge_drawer_wirin
         ov.close()
 
 
-def test_external_rating_slow_scan_paces_one_by_one_caches_scores_and_stops_on_rate_limit(
+def test_external_rating_10player_batch_board_fetches_all_once_caches_same_day_and_stops_on_429(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
+    import time
+
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
     reset_rating_history_store_cache()
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
-    panel = EmbeddedRatingPanel(initial_provider="aramhex")
+
+    queried_log: list[str] = []
+    rate_limit_on: set[str] = set()
+
+    def _fake_fetch(rid: str) -> dict:
+        queried_log.append(rid)
+        if rid in rate_limit_on:
+            return {"outcome": "rate_limited", "error": "今日查询次数已达上限"}
+        if rid == "友5#10005":
+            return {"outcome": "low_sample", "badge": "少局", "games": 4, "status": "low_sample"}
+        if rid == "敌5#20005":
+            return {"outcome": "no_data", "badge": "无数据", "status": "no_data"}
+        base_score = 2500 if rid.startswith("我") or rid.startswith("友") else 2420
+        return {
+            "outcome": "ok",
+            "badge": str(base_score),
+            "score": base_score,
+            "band": "high",
+            "band_name": "高分",
+            "top_pct": 3.5,
+            "games": 120,
+            "region_name": "联盟四区",
+            "status": "ok",
+        }
+
+    fetcher = AramHexBatchFetcher(
+        pace_s=0.005,
+        fetch_fn=_fake_fetch,
+        config_fn=lambda: (True, "", "https://aramhex.com/api/rank"),
+    )
+    ov = InGameRatingOverlay(initial_provider="aramkit", batch_fetcher=fetcher)
     try:
-        assert panel.SLOW_SCAN_INTERVAL_MS >= 12_000
-        panel.set_current_riot_id("我#10001", auto_load_if_visible=False)
-        panel.set_lobby_teams(
-            allies=[("提莫·我", "我#10001"), ("亚索·友", "友#10002")],
-            enemies=[("拉克丝·敌", "敌#10003")],
-            match_key="gid:5001",
-        )
-        assert not panel.slow_scan_btn.isHidden()
+        assert ov.panel.view_mode == "board"
+        assert AramHexBatchFetcher.DEFAULT_PACE_S >= 11.0
 
-        # Starting slow scan loads ONLY the first player (self) and schedules the next one (never all at once)
-        assert panel.start_slow_scan(auto=False) is True
-        assert panel.is_slow_scan_active is True
-        assert panel.active_riot_id == "我#10001"
-        assert panel._slow_scan_timer.isActive() is True
+        allies = [
+            ("提莫·我", "我#10001"),
+            ("亚索·友2", "友2#10002"),
+            ("劫·友3", "友3#10003"),
+            ("锤石·友4", "友4#10004"),
+            ("盲僧·友5", "友5#10005"),
+        ]
+        enemies = [
+            ("拉克丝·敌1", "敌1#20001"),
+            ("女警·敌2", "敌2#20002"),
+            ("酒桶·敌3", "敌3#20003"),
+            ("维克托·敌4", "敌4#20004"),
+            ("维鲁斯·敌5", "敌5#20005"),
+        ]
+        ov.set_current_riot_id("我#10001")
+        ov.sync_lobby_teams(allies, enemies, match_key="gid:5001")
+        # Even if overlay is closed/auto-hidden immediately, background 10-player lookup MUST keep finishing
+        ov.close_btn.click()
 
-        # Extracted visible score updates chip badge and persists to disk for same-day dedup
-        panel._on_dom_score_extracted("我#10001", "aramhex", {"score": "2450分", "band": "高分"})
-        assert "2450" in panel._chip_meta["我#10001"][0].text()
-        assert panel._get_cached_badge("aramhex", "我#10001") == "2450"
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if not fetcher.is_active and len(queried_log) == 10:
+                break
+            time.sleep(0.02)
+        app.processEvents()
+
+        # Every one of the 10 players queried strictly ONCE (never looping on 1 person!)
+        assert len(queried_log) == 10
+        assert len(set(queried_log)) == 10
         assert (tmp_path / RatingHistoryStore.CACHE_FILENAME).is_file()
 
-        # Step to 2nd player
-        panel._step_slow_scan()
-        assert panel.active_riot_id == "友#10002"
+        # Board renders all 10 cards + live team averages (我方 2500 vs 敌方 2420)
+        assert "2500" in ov.panel._board_rows["我#10001"]["score_lbl"].text()
+        assert "样本较少" in ov.panel._board_rows["友5#10005"]["score_lbl"].text()
+        assert "暂无数据" in ov.panel._board_rows["敌5#20005"]["score_lbl"].text()
+        assert "我方均分 2500" in ov.panel.team_summary_lbl.text()
+        assert "敌方均分 2420" in ov.panel.team_summary_lbl.text()
 
-        # Rate-limit error from page immediately halts slow-scan (no retry spam)
-        panel._on_dom_score_extracted("友#10002", "aramhex", {"err": "今日查询次数已达上限"})
-        assert panel.is_slow_scan_active is False
-        assert panel._slow_scan_timer.isActive() is False
-        assert "限流" in panel.status_lbl.text() or "上限" in panel.status_lbl.text()
-
-        # Re-starting skips already-cached player 我#10001 and starts directly from 友#10002
-        assert panel.start_slow_scan(auto=False) is True
-        assert panel.active_riot_id == "友#10002"
-
-        # Switching to Hexdata (no direct URL) stops slow-scan cleanly
-        panel.set_provider("hexdata", load_now=False)
-        assert panel.is_slow_scan_active is False
-        assert panel.slow_scan_btn.isHidden() is True
+        # Match 2 with the exact same 5 allies + 2 brand-new enemies: ONLY the 2 new enemies are queried!
+        queried_log.clear()
+        ov.sync_lobby_teams(
+            allies,
+            [("盖伦·新敌1", "新敌1#30001"), ("诺手·新敌2", "新敌2#30002")],
+            match_key="gid:5002",
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if not fetcher.is_active and len(queried_log) == 2:
+                break
+            time.sleep(0.02)
         app.processEvents()
+        assert queried_log == ["新敌1#30001", "新敌2#30002"]
+
+        # Clicking "网页" on a specific board row opens the on-demand single-player detail view
+        ov.panel._board_rows["新敌1#30001"]["web_btn"].click()
+        assert ov.panel.view_mode == "web"
+        assert ov.panel.active_riot_id == "新敌1#30001"
+
+        # Rate-limit (429) immediately halts queue without retrying or caching player as no_data
+        queried_log.clear()
+        rate_limit_on.add("新敌3#30003")
+        ov.sync_lobby_teams(
+            allies,
+            [("瑞兹·新敌3", "新敌3#30003"), ("安妮·新敌4", "新敌4#30004")],
+            match_key="gid:5003",
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if fetcher.snapshot_state()["rate_limited"]:
+                break
+            time.sleep(0.02)
+        app.processEvents()
+        assert queried_log == ["新敌3#30003"]  # halted before touching 新敌4!
+        assert ov.panel._get_cached_badge("aramhex", "新敌3#30003") == ""
+        assert "上限" in ov.panel.team_summary_lbl.text() or "限流" in ov.panel.team_summary_lbl.text()
     finally:
-        panel.shutdown_webview()
-        panel.close()
+        fetcher.shutdown()
+        ov.close()
         reset_rating_history_store_cache()
 
 
@@ -417,10 +491,11 @@ def test_rating_encounter_tracking_and_ui_familiar_player_badges(
         assert "遇" not in ov.panel._chip_meta["王五#40001"][0].text()
         assert "对手拉克丝" in ov.panel._chip_meta["李四#30001"][0].toolTip()
 
-        # Auto-popup in Match 2 skips already-cached 我#10001 and 李四#30001 -> loads uncached 王五#40001
+        # Auto-popup in Match 2 opens on the 10-player board view showing cached + uncached players together
         ov.show_for_game(auto_popup=True)
-        assert ov.panel.active_riot_id == "王五#40001"
-        assert ov.panel.last_loaded_url == f"https://aramhex.com/rank/#{quote('王五#40001', safe='')}"
+        assert ov.panel.view_mode == "board"
+        assert "2610" in ov.panel._board_rows["李四#30001"]["score_lbl"].text()
+        assert "遇1" in ov.panel._board_rows["李四#30001"]["name_lbl"].text()
 
         # Match 3 (gid:9003): 李四 now shows 遇2 with ally/enemy split in tooltip
         ov.sync_lobby_teams(

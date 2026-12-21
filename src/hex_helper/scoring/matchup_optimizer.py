@@ -4283,7 +4283,7 @@ def build_next_buy_plan(
             store.get_item_info(i).has_grievous
             and (store.get_item_info(i).category == "complete_equipment" or store.get_item_info(i).gold >= 2200)
         )
-        or (normalize_item_id(i) in GW_COMPONENT_ITEMS and inv.complete_count < 4)
+        or (normalize_item_id(i) in GW_COMPONENT_ITEMS and len(inv.complete_items) < 4)
         for i in my_items
     )
     def _try_append_path_item(cand_id: str, cand_name: str = "") -> bool:

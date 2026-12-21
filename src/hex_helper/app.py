@@ -139,7 +139,11 @@ from hex_helper.ui.augment_overlay import AugmentBadgeRenderItem, AugmentBadgesO
 from hex_helper.ui.calibration_ui import CalibrationOverlay
 from hex_helper.ui.champ_select_ui import ChampSelectOverlay
 from hex_helper.ui.edge_drawer import EdgeBuildDrawer
-from hex_helper.ui.external_rating_panel import InGameRatingOverlay, shutdown_shared_rating_profile
+from hex_helper.ui.external_rating_panel import (
+    InGameRatingOverlay,
+    shutdown_aramhex_batch_fetcher,
+    shutdown_shared_rating_profile,
+)
 from hex_helper.ui.feedback_dialog import FeedbackDialog
 from hex_helper.ui.hotkey_settings import HotkeySettingsDialog, format_hotkeys_summary
 from hex_helper.ui.lookup_window import LookupWindow
@@ -13330,6 +13334,7 @@ class HexHelperController:
                     w.close()
                 except Exception:
                     pass
+        shutdown_aramhex_batch_fetcher()
         shutdown_shared_rating_profile()
         self.tray.hide()
         self.qt_app.quit()

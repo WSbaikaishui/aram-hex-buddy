@@ -1,8 +1,18 @@
-"""Embedded official web-page hidden MMR viewer (AramHex / ARAMKit / Hexdata) for LookupWindow & in-game overlay.
+"""10-player external hidden MMR board + on-demand embedded web viewer (AramHex / ARAMKit / Hexdata).
 
-Strictly loads each platform's own public shareable URL inside a visible QWebEngineView
-(or gracefully falls back to opening the system browser when QtWebEngine is unavailable or
-running under QT_QPA_PLATFORM=offscreen). Never bypasses login, CAPTCHA, Turnstile, or PoW.
+Design:
+- Default view is a native 10-player scoreboard (我方 5 人 vs 敌方 5 人) powered by a shared,
+  respectful background queue (`AramHexBatchFetcher`) that queries ONLY uncached lobby players
+  one-by-one via AramHex's official public `/api/rank` endpoint at >=11.5s spacing (< 6/min limit),
+  respects `/config.json` `rank.enabled` kill-switch and HTTP 429 rate limits (halts immediately,
+  never bypasses CAPTCHA/Turnstile/login/limits), and keeps running cleanly even after the in-game
+  overlay auto-hides so all 10 players finish populating.
+- Same-day persistent local cache (`%LOCALAPPDATA%\\HexHelper\\rating_score_cache.json`) guarantees
+  the same player is never re-queried on the same local calendar day (even across restarts).
+- Familiar-stranger ("遇到过 / 老熟人") tracking records non-self, non-friend, non-premade players
+  once per distinct match and highlights them on both the 10-player board and detail chips.
+- Clicking any player's "网页" button or toggling "单人网页" opens the optional lazy QWebEngineView
+  pointing to official public pages (AramHex / ARAMKit / Hexdata).
 """
 
 from __future__ import annotations
@@ -12,6 +22,8 @@ import logging
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -19,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import quote
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, QUrl
+from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QMouseEvent, QScreen
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +40,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -59,10 +73,10 @@ RATING_PROVIDERS: tuple[RatingProviderSpec, ...] = (
     ),
     RatingProviderSpec(
         key="aramkit",
-        label="ARAMKit（免登录直出）",
+        label="ARAMKit（需人机验证）",
         short_label="ARAMKit",
         base_url="https://aramkit.cn/zh-CN/rating",
-        hint="免登录 · 自动带入游戏名#编号加载隐藏分、表现分与近期对局",
+        hint="需在下方网页通过人机验证后查看隐藏分与近期战绩",
         supports_direct_id=True,
     ),
     RatingProviderSpec(
@@ -79,9 +93,19 @@ _PROVIDER_BY_KEY: dict[str, RatingProviderSpec] = {p.key: p for p in RATING_PROV
 DEFAULT_RATING_PROVIDER = "aramhex"
 VALID_RATING_PROVIDERS: frozenset[str] = frozenset(_PROVIDER_BY_KEY.keys())
 
+ARAMHEX_CONFIG_URL = "https://aramhex.com/config.json"
+ARAMHEX_RANK_API_URL = "https://aramhex.com/api/rank"
+
 # Shared persistent QWebEngineProfile prevents Chromium SQLite storage lock conflicts across panels
 _SHARED_RATING_PROFILE: Any = None
 _RATE_LIMIT_KEYWORDS: tuple[str, ...] = ("上限", "限流", "频繁", "429", "次数", "明日", "稍后再试", "关闭")
+
+_BAND_COLORS: dict[str, tuple[str, str, str]] = {
+    "top": ("#FBBF24", "rgba(245, 158, 11, 46)", "rgba(251, 191, 36, 150)"),      # 顶尖 gold
+    "high": ("#38BDF8", "rgba(14, 165, 233, 42)", "rgba(56, 189, 248, 145)"),     # 高分 cyan
+    "mid": ("#34D399", "rgba(16, 185, 129, 38)", "rgba(52, 211, 153, 130)"),      # 中分 emerald
+    "casual": ("#94A3B8", "rgba(100, 116, 139, 36)", "rgba(148, 163, 184, 100)"), # 娱乐 slate
+}
 
 _EXTRACT_SCORE_JS = """
 (() => {
@@ -130,6 +154,95 @@ def _extract_champ_from_label(label: str, canonical_riot_id: str) -> str:
     if not left or left == game_name:
         return ""
     return left
+
+
+def _format_top_pct(top_pct: float | None) -> str:
+    if top_pct is None:
+        return ""
+    v = float(top_pct)
+    if v < 1.0:
+        return f"前{v:.2f}%"
+    if v < 10.0:
+        return f"前{v:.1f}%"
+    return f"前{v:.0f}%"
+
+
+def _format_encounter_when(date_str: str, today_str: str) -> str:
+    ds = str(date_str or "").strip()
+    if not ds:
+        return ""
+    if ds == today_str:
+        return "今天"
+    if len(ds) >= 10 and ds[4] == "-" and ds[7] == "-":
+        return ds[5:10]
+    return ds
+
+
+def normalize_provider_key(provider_key: str | None) -> str:
+    norm = str(provider_key or "").strip().lower()
+    return norm if norm in _PROVIDER_BY_KEY else DEFAULT_RATING_PROVIDER
+
+
+def normalize_riot_id(raw: str | None) -> tuple[str, str, str]:
+    """Parse 'GameName#TagLine' (supporting full-width '＃') into (canonical_id, game_name, tag_line)."""
+    text = str(raw or "").strip().replace("＃", "#")
+    if not text:
+        return "", "", ""
+    if "#" not in text:
+        clean_name = text.strip()
+        return clean_name, clean_name, ""
+    left, right = text.split("#", 1)
+    game_name = left.strip()
+    tag_line = right.strip().lstrip("#").strip()
+    if game_name and tag_line:
+        return f"{game_name}#{tag_line}", game_name, tag_line
+    if game_name:
+        return game_name, game_name, ""
+    return "", "", ""
+
+
+def build_rating_url(provider_key: str | None, riot_id: str | None = "") -> str:
+    """Construct the official public shareable URL for the selected rating provider."""
+    key = normalize_provider_key(provider_key)
+    spec = _PROVIDER_BY_KEY[key]
+    canonical, game_name, tag_line = normalize_riot_id(riot_id)
+    if key == "aramhex":
+        if game_name and tag_line:
+            return f"{spec.base_url}#{quote(canonical, safe='')}"
+        return spec.base_url
+    if key == "aramkit":
+        if game_name and tag_line:
+            return (
+                f"{spec.base_url}?gameName={quote(game_name, safe='')}"
+                f"&tagLine={quote(tag_line, safe='')}"
+            )
+        return spec.base_url
+    return spec.base_url
+
+
+def is_webengine_supported() -> bool:
+    """Return True iff QtWebEngineWidgets can be safely instantiated in the current runtime."""
+    qpa = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if qpa in ("offscreen", "minimal", "minimalegl"):
+        return False
+    if os.environ.get("HEX_DISABLE_WEBENGINE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        import PySide6.QtWebEngineWidgets  # noqa: F401
+        import PySide6.QtWebEngineCore  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def is_auto_batch_fetch_allowed() -> bool:
+    """Disable real internet auto-fetching under headless/offscreen test environments."""
+    qpa = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if qpa in ("offscreen", "minimal", "minimalegl"):
+        return False
+    if os.environ.get("HEX_DISABLE_AUTO_RATING_FETCH", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    return True
 
 
 class RatingHistoryStore:
@@ -217,7 +330,8 @@ class RatingHistoryStore:
             if str(entry.get("date") or "") != day:
                 return None
             badge = str(entry.get("badge") or "").strip()
-            if not badge:
+            status = str(entry.get("status") or "").strip()
+            if not badge and status not in ("low_sample", "no_data"):
                 return None
             return dict(entry)
 
@@ -240,13 +354,16 @@ class RatingHistoryStore:
             scores = self._data.get("scores", {})
             entry = scores.get(prov, {}).get(cid)
             if isinstance(entry, dict) and str(entry.get("badge") or "").strip():
-                return dict(entry)
+                if str(entry.get("status") or "ok") != "no_data":
+                    return dict(entry)
             best: dict[str, Any] | None = None
             for bucket in scores.values():
                 if not isinstance(bucket, dict):
                     continue
                 cand = bucket.get(cid)
                 if isinstance(cand, dict) and str(cand.get("badge") or "").strip():
+                    if str(cand.get("status") or "ok") == "no_data":
+                        continue
                     if best is None or int(cand.get("updated_at", 0)) > int(best.get("updated_at", 0)):
                         best = dict(cand)
             return best
@@ -258,20 +375,37 @@ class RatingHistoryStore:
         badge: str,
         *,
         band: str = "",
+        score: int | None = None,
+        band_name: str = "",
+        top_pct: float | None = None,
+        games: int | None = None,
+        region_name: str = "",
+        solo_top_pct: float | None = None,
+        status: str = "ok",
         today: str | None = None,
     ) -> None:
         prov = normalize_provider_key(provider)
         cid, gn, tl = normalize_riot_id(riot_id)
         clean_badge = str(badge or "").strip()
-        if not (gn and tl and clean_badge):
+        clean_status = str(status or "ok").strip()
+        if not (gn and tl) or (not clean_badge and clean_status not in ("low_sample", "no_data")):
             return
+        if score is None and clean_badge.isdigit():
+            score = int(clean_badge)
         day = _local_today_str(today)
         with self._lock:
             bucket = self._data.setdefault("scores", {}).setdefault(prov, {})
             bucket[cid] = {
                 "date": day,
                 "badge": clean_badge,
+                "score": score,
                 "band": str(band or "").strip(),
+                "band_name": str(band_name or band or "").strip(),
+                "top_pct": top_pct,
+                "games": games,
+                "region_name": str(region_name or "").strip(),
+                "solo_top_pct": solo_top_pct,
+                "status": clean_status,
                 "updated_at": int(time.time()),
             }
             self._save_locked(day)
@@ -311,7 +445,6 @@ class RatingHistoryStore:
                     champ = _extract_champ_from_label(label, cid)
                     rec = encounters.get(cid)
                     if isinstance(rec, dict) and str(rec.get("last_match_key") or "") == mk:
-                        # Same match synced again (e.g. loading -> live): fill missing champ only, never double-count
                         if champ and not str(rec.get("last_champ") or ""):
                             rec["last_champ"] = champ
                             changed = True
@@ -421,15 +554,451 @@ def reset_rating_history_store_cache() -> None:
         _SHARED_HISTORY_STORE = None
 
 
-def _format_encounter_when(date_str: str, today_str: str) -> str:
-    ds = str(date_str or "").strip()
-    if not ds:
-        return ""
-    if ds == today_str:
-        return "今天"
-    if len(ds) >= 10 and ds[4] == "-" and ds[7] == "-":
-        return ds[5:10]
-    return ds
+def _http_get_json_direct_first(url: str, headers: dict[str, str], timeout_s: float = 12.0) -> tuple[int, dict[str, Any]]:
+    """Perform read-only GET preferring direct connection (no stale local proxy), falling back to system proxy."""
+    req = urllib.request.Request(url, headers=headers)
+    openers = [
+        urllib.request.build_opener(urllib.request.ProxyHandler({})),
+        urllib.request.build_opener(),
+    ]
+    last_exc: Exception | None = None
+    for idx, opener in enumerate(openers):
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                data = json.loads(raw) if raw.strip() else {}
+                return int(getattr(resp, "status", 200)), (data if isinstance(data, dict) else {})
+        except urllib.error.HTTPError as http_err:
+            raw = ""
+            try:
+                raw = http_err.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            try:
+                data = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                data = {"error": raw.strip()} if raw.strip() else {}
+            return int(http_err.code), (data if isinstance(data, dict) else {})
+        except Exception as exc:
+            last_exc = exc
+            if idx == 0:
+                continue
+    raise last_exc or RuntimeError("HTTP GET failed")
+
+
+def fetch_aramhex_rank_config(timeout_s: float = 8.0) -> tuple[bool, str, str]:
+    """Read AramHex public /config.json kill-switch -> (enabled, message, api_url)."""
+    try:
+        code, body = _http_get_json_direct_first(
+            ARAMHEX_CONFIG_URL,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"},
+            timeout_s=timeout_s,
+        )
+        if code == 200 and isinstance(body, dict):
+            rank_cfg = body.get("rank")
+            if isinstance(rank_cfg, dict):
+                enabled = rank_cfg.get("enabled", True) is not False
+                msg = str(rank_cfg.get("message") or "").strip()
+                api_url = str(rank_cfg.get("api") or ARAMHEX_RANK_API_URL).strip() or ARAMHEX_RANK_API_URL
+                return enabled, msg, api_url
+    except Exception:
+        pass
+    return True, "", ARAMHEX_RANK_API_URL
+
+
+def fetch_aramhex_player_rank(riot_id: str, *, api_url: str = ARAMHEX_RANK_API_URL, timeout_s: float = 12.0) -> dict[str, Any]:
+    """Fetch one player's public AramHex rank JSON and normalize into a clean result dict."""
+    cid, gn, tl = normalize_riot_id(riot_id)
+    if not (gn and tl):
+        return {"outcome": "invalid", "error": "invalid riot id"}
+    url = f"{api_url.rstrip('?')}?id={quote(cid, safe='')}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Referer": "https://aramhex.com/rank/",
+        "X-AramHex": "web",
+        "X-AramHex-Score-Policy": "v2",
+    }
+    try:
+        code, body = _http_get_json_direct_first(url, headers=headers, timeout_s=timeout_s)
+    except Exception as exc:
+        return {"outcome": "error", "error": f"网络异常: {type(exc).__name__}"}
+
+    err_msg = str(body.get("error") or body.get("message") or "").strip()
+    if code == 429 or (err_msg and any(k in err_msg for k in _RATE_LIMIT_KEYWORDS)):
+        return {"outcome": "rate_limited", "error": err_msg or "今日查询额度已达上限"}
+
+    if code == 200:
+        results = body.get("results")
+        if isinstance(results, list) and results:
+            r = results[0] if isinstance(results[0], dict) else {}
+            games = int(r.get("games") or 0)
+            region_name = str(r.get("region_name") or "").strip()
+            band = str(r.get("band") or "").strip()
+            band_name = str(r.get("band_name") or "").strip()
+            eligible = r.get("score_eligible") is not False and r.get("top") is not None
+            if eligible:
+                raw_score = r.get("score")
+                score_val = int(round(float(raw_score))) if raw_score is not None else None
+                top_pct = round(float(r["top"]) * 100.0, 2)
+                solo_top_pct = (
+                    round(float(r["solo_top"]) * 100.0, 2)
+                    if r.get("solo_top") is not None
+                    else None
+                )
+                badge = str(score_val) if score_val is not None else _format_top_pct(top_pct)
+                return {
+                    "outcome": "ok",
+                    "badge": badge,
+                    "score": score_val,
+                    "band": band,
+                    "band_name": band_name,
+                    "top_pct": top_pct,
+                    "games": games,
+                    "region_name": region_name,
+                    "solo_top_pct": solo_top_pct,
+                    "status": "ok",
+                }
+            return {
+                "outcome": "low_sample",
+                "badge": "少局",
+                "score": None,
+                "band": "",
+                "band_name": "样本较少",
+                "top_pct": None,
+                "games": games,
+                "region_name": region_name,
+                "solo_top_pct": None,
+                "status": "low_sample",
+            }
+        return {"outcome": "no_data", "badge": "无数据", "status": "no_data"}
+
+    if code == 404 or any(w in err_msg for w in ("未找到", "没有", "暂无", "不存在", "无记录")):
+        return {"outcome": "no_data", "badge": "无数据", "status": "no_data"}
+
+    return {"outcome": "error", "error": err_msg or f"查询失败 ({code})"}
+
+
+class AramHexBatchFetcher:
+    """Shared gentle 1-by-1 background fetcher for all 10 lobby players (respects 6/min & 429 limits)."""
+
+    DEFAULT_PACE_S = 11.5  # <= 5.2 req/min, strictly below AramHex 6 req/min limit
+
+    def __init__(
+        self,
+        *,
+        pace_s: float = DEFAULT_PACE_S,
+        fetch_fn: Callable[[str], dict[str, Any]] | None = None,
+        config_fn: Callable[[], tuple[bool, str, str]] | None = None,
+        store_getter: Callable[[], RatingHistoryStore] = get_rating_history_store,
+    ) -> None:
+        self._pace_s = max(0.0, float(pace_s))
+        self._custom_fetch_fn = fetch_fn
+        self._custom_config_fn = config_fn
+        self._store_getter = store_getter
+
+        self._cond = threading.Condition()
+        self._listeners: list[Callable[[], None]] = []
+        self._match_key: str = ""
+        self._all_targets: list[str] = []
+        self._queue: list[str] = []
+        self._current_riot_id: str = ""
+        self._active: bool = False
+        self._paused: bool = False
+        self._shutdown: bool = False
+        self._rate_limited: bool = False
+        self._rate_limit_msg: str = ""
+        self._transient_errors: dict[str, str] = {}
+        self._last_net_mono: float = -9999.0
+        self._last_config_check_mono: float = -9999.0
+        self._api_url: str = ARAMHEX_RANK_API_URL
+        self._worker: threading.Thread | None = None
+
+    def add_listener(self, callback: Callable[[], None]) -> None:
+        with self._cond:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[], None]) -> None:
+        with self._cond:
+            self._listeners = [cb for cb in self._listeners if cb is not callback]
+
+    def _notify(self) -> None:
+        with self._cond:
+            cbs = list(self._listeners)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _ensure_worker_locked(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._worker = threading.Thread(
+            target=self._run_loop,
+            name="HexAramHex10Batch",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def set_targets(
+        self,
+        riot_ids: Iterable[str],
+        *,
+        match_key: str = "",
+        self_riot_id: str = "",
+        auto_start: bool = True,
+    ) -> int:
+        """Register lobby Riot IDs for gentle 1-by-1 background lookup; skips anyone cached today."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in riot_ids or ():
+            cid, gn, tl = normalize_riot_id(raw)
+            if gn and tl and cid not in seen:
+                seen.add(cid)
+                ordered.append(cid)
+        self_cid, s_gn, s_tl = normalize_riot_id(self_riot_id)
+        if s_gn and s_tl and self_cid in ordered:
+            ordered.remove(self_cid)
+            ordered.insert(0, self_cid)
+
+        store = self._store_getter()
+        uncached: list[str] = [rid for rid in ordered if store.get_today_score("aramhex", rid) is None]
+        mk = str(match_key or "").strip()
+
+        with self._cond:
+            same_match = bool(mk and mk == self._match_key)
+            if not same_match and mk:
+                self._match_key = mk
+                self._transient_errors.clear()
+                self._all_targets = list(ordered)
+                self._queue = [rid for rid in uncached if rid != self._current_riot_id]
+            else:
+                if mk:
+                    self._match_key = mk
+                self._all_targets = list(ordered)
+                # Append any newly discovered uncached targets (e.g. champ select -> loading 10 players)
+                existing = set(self._queue)
+                if self._current_riot_id:
+                    existing.add(self._current_riot_id)
+                # Prune targets no longer in lobby
+                target_set = set(ordered)
+                self._queue = [rid for rid in self._queue if rid in target_set and store.get_today_score("aramhex", rid) is None]
+                for rid in uncached:
+                    if rid not in existing:
+                        self._queue.append(rid)
+
+            can_run = self._custom_fetch_fn is not None or is_auto_batch_fetch_allowed()
+            if auto_start and can_run and not self._rate_limited and not self._paused and self._queue:
+                self._active = True
+                self._ensure_worker_locked()
+                self._cond.notify_all()
+            elif not self._queue and not self._current_riot_id:
+                self._active = False
+            pending_count = len(self._queue)
+
+        self._notify()
+        return pending_count
+
+    def start(self, *, reset_rate_limit: bool = False) -> bool:
+        store = self._store_getter()
+        with self._cond:
+            if reset_rate_limit:
+                self._rate_limited = False
+                self._rate_limit_msg = ""
+            if self._rate_limited:
+                return False
+            self._paused = False
+            self._transient_errors.clear()
+            self._queue = [
+                rid
+                for rid in self._all_targets
+                if rid != self._current_riot_id and store.get_today_score("aramhex", rid) is None
+            ]
+            if not self._queue and not self._current_riot_id:
+                self._active = False
+                self._notify()
+                return False
+            can_run = self._custom_fetch_fn is not None or is_auto_batch_fetch_allowed()
+            if not can_run:
+                return False
+            self._active = True
+            self._ensure_worker_locked()
+            self._cond.notify_all()
+        self._notify()
+        return True
+
+    def pause(self) -> None:
+        with self._cond:
+            self._paused = True
+            self._active = False
+            self._cond.notify_all()
+        self._notify()
+
+    def clear_for_new_match(self) -> None:
+        with self._cond:
+            self._match_key = ""
+            self._all_targets.clear()
+            self._queue.clear()
+            self._transient_errors.clear()
+            self._active = False
+            self._cond.notify_all()
+        self._notify()
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._shutdown = True
+            self._active = False
+            self._queue.clear()
+            self._cond.notify_all()
+        w = self._worker
+        if w is not None and w.is_alive():
+            try:
+                w.join(timeout=1.5)
+            except Exception:
+                pass
+
+    @property
+    def is_active(self) -> bool:
+        with self._cond:
+            return bool(self._active and (self._queue or self._current_riot_id))
+
+    def snapshot_state(self) -> dict[str, Any]:
+        store = self._store_getter()
+        with self._cond:
+            targets = list(self._all_targets)
+            done = sum(1 for rid in targets if store.get_today_score("aramhex", rid) is not None)
+            wait_s = max(0.0, self._pace_s - (time.monotonic() - self._last_net_mono)) if self._active else 0.0
+            return {
+                "active": bool(self._active and (self._queue or self._current_riot_id)),
+                "paused": bool(self._paused),
+                "current_riot_id": self._current_riot_id,
+                "queued": tuple(self._queue),
+                "total": len(targets),
+                "done": done,
+                "rate_limited": bool(self._rate_limited),
+                "rate_limit_msg": self._rate_limit_msg,
+                "next_wait_s": wait_s,
+                "transient_errors": dict(self._transient_errors),
+            }
+
+    def _run_loop(self) -> None:
+        while True:
+            rid = ""
+            with self._cond:
+                while not self._shutdown:
+                    if not self._active or self._paused or self._rate_limited or not self._queue:
+                        self._active = False
+                        self._cond.wait(timeout=1.0)
+                        continue
+                    wait_s = self._pace_s - (time.monotonic() - self._last_net_mono)
+                    if wait_s > 0.02:
+                        self._cond.wait(timeout=min(wait_s, 1.0))
+                        continue
+                    rid = self._queue.pop(0)
+                    # Skip if cached by another trigger while waiting
+                    if self._store_getter().get_today_score("aramhex", rid) is not None:
+                        rid = ""
+                        if not self._queue:
+                            self._active = False
+                        continue
+                    self._current_riot_id = rid
+                    break
+                if self._shutdown:
+                    self._current_riot_id = ""
+                    return
+
+            self._notify()
+
+            # Respect AramHex /config.json rank.enabled kill-switch (checked at most once/hour)
+            now_m = time.monotonic()
+            if (now_m - self._last_config_check_mono) >= 3600.0:
+                self._last_config_check_mono = now_m
+                cfg_fn = self._custom_config_fn or fetch_aramhex_rank_config
+                try:
+                    enabled, off_msg, api_url = cfg_fn()
+                except Exception:
+                    enabled, off_msg, api_url = True, "", ARAMHEX_RANK_API_URL
+                if api_url:
+                    self._api_url = api_url
+                if not enabled:
+                    with self._cond:
+                        self._current_riot_id = ""
+                        self._rate_limited = True
+                        self._rate_limit_msg = off_msg or "AramHex 查分服务暂时关闭，请稍后再试"
+                        self._active = False
+                        self._queue.clear()
+                    self._notify()
+                    continue
+
+            # Perform single respectful rank lookup
+            try:
+                if self._custom_fetch_fn is not None:
+                    res = self._custom_fetch_fn(rid)
+                else:
+                    res = fetch_aramhex_player_rank(rid, api_url=self._api_url)
+            except Exception as exc:
+                res = {"outcome": "error", "error": f"查询异常: {type(exc).__name__}"}
+
+            self._last_net_mono = time.monotonic()
+            outcome = str((res or {}).get("outcome") or "error")
+            store = self._store_getter()
+
+            if outcome in ("ok", "low_sample", "no_data"):
+                store.set_today_score(
+                    "aramhex",
+                    rid,
+                    str(res.get("badge") or ("少局" if outcome == "low_sample" else "无数据")),
+                    band=str(res.get("band") or ""),
+                    score=res.get("score"),
+                    band_name=str(res.get("band_name") or ""),
+                    top_pct=res.get("top_pct"),
+                    games=res.get("games"),
+                    region_name=str(res.get("region_name") or ""),
+                    solo_top_pct=res.get("solo_top_pct"),
+                    status=str(res.get("status") or outcome),
+                )
+                with self._cond:
+                    self._transient_errors.pop(rid, None)
+                    self._current_riot_id = ""
+                    if not self._queue:
+                        self._active = False
+            elif outcome == "rate_limited":
+                with self._cond:
+                    self._current_riot_id = ""
+                    self._rate_limited = True
+                    self._rate_limit_msg = str(res.get("error") or "AramHex 今日免费查分额度已满")
+                    self._active = False
+                    self._queue.clear()
+            else:
+                with self._cond:
+                    self._transient_errors[rid] = str(res.get("error") or "请求失败")
+                    self._current_riot_id = ""
+                    if not self._queue:
+                        self._active = False
+
+            self._notify()
+
+
+_SHARED_BATCH_FETCHER: AramHexBatchFetcher | None = None
+_SHARED_BATCH_LOCK = threading.Lock()
+
+
+def get_aramhex_batch_fetcher() -> AramHexBatchFetcher:
+    global _SHARED_BATCH_FETCHER
+    with _SHARED_BATCH_LOCK:
+        if _SHARED_BATCH_FETCHER is None:
+            _SHARED_BATCH_FETCHER = AramHexBatchFetcher()
+        return _SHARED_BATCH_FETCHER
+
+
+def shutdown_aramhex_batch_fetcher() -> None:
+    global _SHARED_BATCH_FETCHER
+    with _SHARED_BATCH_LOCK:
+        fetcher = _SHARED_BATCH_FETCHER
+        _SHARED_BATCH_FETCHER = None
+    if fetcher is not None:
+        fetcher.shutdown()
 
 
 def _get_shared_rating_profile() -> Any:
@@ -466,63 +1035,6 @@ def shutdown_shared_rating_profile() -> None:
             pass
 
 
-def normalize_provider_key(provider_key: str | None) -> str:
-    norm = str(provider_key or "").strip().lower()
-    return norm if norm in _PROVIDER_BY_KEY else DEFAULT_RATING_PROVIDER
-
-
-def normalize_riot_id(raw: str | None) -> tuple[str, str, str]:
-    """Parse 'GameName#TagLine' (supporting full-width '＃') into (canonical_id, game_name, tag_line)."""
-    text = str(raw or "").strip().replace("＃", "#")
-    if not text:
-        return "", "", ""
-    if "#" not in text:
-        clean_name = text.strip()
-        return clean_name, clean_name, ""
-    left, right = text.split("#", 1)
-    game_name = left.strip()
-    tag_line = right.strip().lstrip("#").strip()
-    if game_name and tag_line:
-        return f"{game_name}#{tag_line}", game_name, tag_line
-    if game_name:
-        return game_name, game_name, ""
-    return "", "", ""
-
-
-def build_rating_url(provider_key: str | None, riot_id: str | None = "") -> str:
-    """Construct the official public shareable URL for the selected rating provider."""
-    key = normalize_provider_key(provider_key)
-    spec = _PROVIDER_BY_KEY[key]
-    canonical, game_name, tag_line = normalize_riot_id(riot_id)
-    if key == "aramhex":
-        if game_name and tag_line:
-            return f"{spec.base_url}#{quote(canonical, safe='')}"
-        return spec.base_url
-    if key == "aramkit":
-        if game_name and tag_line:
-            return (
-                f"{spec.base_url}?gameName={quote(game_name, safe='')}"
-                f"&tagLine={quote(tag_line, safe='')}"
-            )
-        return spec.base_url
-    return spec.base_url
-
-
-def is_webengine_supported() -> bool:
-    """Return True iff QtWebEngineWidgets can be safely instantiated in the current runtime."""
-    qpa = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
-    if qpa in ("offscreen", "minimal", "minimalegl"):
-        return False
-    if os.environ.get("HEX_DISABLE_WEBENGINE", "").strip().lower() in ("1", "true", "yes"):
-        return False
-    try:
-        import PySide6.QtWebEngineWidgets  # noqa: F401
-        import PySide6.QtWebEngineCore  # noqa: F401
-    except Exception:
-        return False
-    return True
-
-
 def _make_webengine_page_cls() -> type[Any] | None:
     try:
         from PySide6.QtWebEngineCore import QWebEnginePage
@@ -538,10 +1050,16 @@ def _make_webengine_page_cls() -> type[Any] | None:
     return _RatingWebPage
 
 
-class EmbeddedRatingPanel(QWidget):
-    """Self-contained embedded web rating viewer with gentle 1-by-1 slow-scan and fallback."""
+class _BatchSignalRelay(QObject):
+    """Thread-safe Qt signal relay from AramHexBatchFetcher worker thread to UI thread."""
 
-    SLOW_SCAN_INTERVAL_MS = 12_500  # 12.5s/player (< 5/min, safely under AramHex 6/min limit)
+    updated = Signal()
+
+
+class EmbeddedRatingPanel(QWidget):
+    """10-player external hidden MMR scoreboard (default) + on-demand embedded web detail viewer."""
+
+    SLOW_SCAN_INTERVAL_MS = 11_500
     _DOM_POLL_DELAY_MS = 1_600
     _DOM_POLL_MAX_TRIES = 4
 
@@ -553,6 +1071,7 @@ class EmbeddedRatingPanel(QWidget):
         compact: bool = False,
         on_prefs_changed: Callable[[str, str], None] | None = None,
         on_user_interacted: Callable[[], None] | None = None,
+        batch_fetcher: AramHexBatchFetcher | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -563,6 +1082,8 @@ class EmbeddedRatingPanel(QWidget):
         self._active_riot_id: str = canonical_init
         self._on_prefs_changed = on_prefs_changed
         self._on_user_interacted = on_user_interacted
+        self._batch_fetcher: AramHexBatchFetcher = batch_fetcher or get_aramhex_batch_fetcher()
+        self._view_mode: str = "board"  # "board" (10-player auto-board, default) | "web" (single-player detail page)
         self._loaded_once: bool = False
         self._last_loaded_url: str = ""
         self._pending_nav_url: str = ""
@@ -574,16 +1095,13 @@ class EmbeddedRatingPanel(QWidget):
         self._provider_btns: dict[str, QPushButton] = {}
         self._quick_player_buttons: list[QPushButton] = []
         self._chip_meta: dict[str, tuple[QPushButton, str, str]] = {}
+        self._ally_players: list[tuple[str, str]] = []
+        self._enemy_players: list[tuple[str, str]] = []
         self._lobby_order: list[str] = []
         self._current_match_key: str = ""
         self._excluded_encounter_ids: frozenset[str] = frozenset()
-        self._slow_scan_active: bool = False
-        self._slow_scan_queue: list[str] = []
-        self._slow_scan_total: int = 0
-        self._slow_scan_done: int = 0
-        self._slow_scan_timer = QTimer(self)
-        self._slow_scan_timer.setSingleShot(True)
-        self._slow_scan_timer.timeout.connect(self._step_slow_scan)
+        self._board_rows: dict[str, dict[str, Any]] = {}
+
         self._dom_poll_timer = QTimer(self)
         self._dom_poll_timer.setSingleShot(True)
         self._dom_poll_timer.timeout.connect(self._poll_rendered_score)
@@ -591,7 +1109,20 @@ class EmbeddedRatingPanel(QWidget):
         self._dom_poll_riot_id: str = ""
         self._dom_poll_provider: str = ""
 
+        self._batch_relay = _BatchSignalRelay(self)
+        self._batch_relay.updated.connect(self._on_batch_updated, Qt.ConnectionType.QueuedConnection)
+        self._batch_listener = self._emit_batch_update
+        self._batch_fetcher.add_listener(self._batch_listener)
+
         self._build_ui()
+        self._refresh_board_view()
+
+    def _emit_batch_update(self) -> None:
+        if not self._cleaned_up:
+            try:
+                self._batch_relay.updated.emit()
+            except Exception:
+                pass
 
     @property
     def active_provider(self) -> str:
@@ -609,6 +1140,14 @@ class EmbeddedRatingPanel(QWidget):
     def has_live_webengine(self) -> bool:
         return self._web_view is not None
 
+    @property
+    def view_mode(self) -> str:
+        return self._view_mode
+
+    @property
+    def is_slow_scan_active(self) -> bool:
+        return self._batch_fetcher.is_active
+
     def _notify_user_interacted(self) -> None:
         if self._on_user_interacted is not None:
             try:
@@ -621,11 +1160,173 @@ class EmbeddedRatingPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(5 if self._compact else 6)
 
-        # 1. Compact Toolbar (Provider Switcher + Riot ID Input + Actions)
+        _btn_qss = (
+            "QPushButton { background-color: rgba(30, 41, 59, 230); "
+            "border: 1px solid rgba(148, 163, 184, 72); border-radius: 6px; "
+            "padding: 2px 8px; color: #E2E8F0; font-size: 11px; }"
+            "QPushButton:hover { background-color: rgba(51, 65, 85, 240); border-color: #2DD4BF; color: #FFFFFF; }"
+            "QPushButton:disabled { color: #64748B; border-color: rgba(148, 163, 184, 28); }"
+        )
+        _primary_qss = (
+            "QPushButton { background-color: rgba(13, 148, 136, 72); "
+            "border: 1px solid rgba(45, 212, 191, 165); border-radius: 6px; "
+            "padding: 2px 10px; color: #CCFBF1; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: rgba(20, 184, 166, 115); color: #FFFFFF; }"
+        )
+        btn_h = 24 if self._compact else 26
+
+        # 1. Unified Top Mode & Progress Bar
+        top_bar = QFrame()
+        top_bar.setStyleSheet(
+            "QFrame { background-color: rgba(15, 23, 42, 236); "
+            "border: 1px solid rgba(45, 212, 191, 58); border-radius: 8px; }"
+        )
+        tbl = QVBoxLayout(top_bar)
+        tbl.setContentsMargins(8 if self._compact else 10, 5 if self._compact else 6, 8 if self._compact else 10, 5 if self._compact else 6)
+        tbl.setSpacing(4)
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(5)
+
+        self.mode_board_btn = QPushButton("十人总览（自动查全员）")
+        self.mode_board_btn.setCheckable(True)
+        self.mode_board_btn.setChecked(True)
+        self.mode_board_btn.setFixedHeight(btn_h)
+        self.mode_board_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mode_board_btn.clicked.connect(lambda: self.set_view_mode("board", user_initiated=True))
+        mode_row.addWidget(self.mode_board_btn)
+
+        self.mode_web_btn = QPushButton("单人网页详情")
+        self.mode_web_btn.setCheckable(True)
+        self.mode_web_btn.setChecked(False)
+        self.mode_web_btn.setFixedHeight(btn_h)
+        self.mode_web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mode_web_btn.clicked.connect(lambda: self.set_view_mode("web", user_initiated=True))
+        mode_row.addWidget(self.mode_web_btn)
+
+        mode_row.addStretch(1)
+
+        self.status_lbl = QLabel("进局自动查全员 10 人（当日同人不重查）")
+        self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
+        mode_row.addWidget(self.status_lbl)
+
+        self.slow_scan_btn = QPushButton("自动查全员")
+        self.slow_scan_btn.setFixedHeight(btn_h)
+        self.slow_scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.slow_scan_btn.setStyleSheet(_btn_qss)
+        self.slow_scan_btn.setToolTip("后台按 11.5 秒/人温和自动查完本局 10 人隐藏分（当日本地缓存不重查，遇限流自动停止）")
+        self.slow_scan_btn.clicked.connect(self.toggle_slow_scan)
+        self.slow_scan_btn.hide()
+        mode_row.addWidget(self.slow_scan_btn)
+
+        tbl.addLayout(mode_row)
+
+        # Familiar-stranger ("遇到过") banner — shared across board & detail views
+        self.encounter_banner_lbl = QLabel("")
+        self.encounter_banner_lbl.setWordWrap(True)
+        self.encounter_banner_lbl.setStyleSheet(
+            "QLabel { background-color: rgba(124, 58, 237, 42); "
+            "border: 1px solid rgba(167, 139, 250, 125); border-radius: 6px; "
+            "padding: 3px 8px; color: #EDE9FE; font-size: 10px; }"
+        )
+        self.encounter_banner_lbl.hide()
+        tbl.addWidget(self.encounter_banner_lbl)
+
+        root.addWidget(top_bar)
+
+        # 2. Stacked Content Area: Page 0 = 10-Player Board (default), Page 1 = Single-Player Web Detail
+        self.mode_stack = QStackedWidget()
+        root.addWidget(self.mode_stack, 1)
+
+        # --- Page 0: Native 10-Player Hidden MMR Board ---
+        self.board_page = QWidget()
+        bpl = QVBoxLayout(self.board_page)
+        bpl.setContentsMargins(0, 0, 0, 0)
+        bpl.setSpacing(5)
+
+        self.team_summary_lbl = QLabel("等待对局 10 人信息 · 进选人/读条/局内后自动后台查完全员隐藏分")
+        self.team_summary_lbl.setStyleSheet(
+            "QLabel { background-color: rgba(15, 23, 42, 215); "
+            "border: 1px solid rgba(148, 163, 184, 52); border-radius: 7px; "
+            "padding: 5px 10px; color: #CBD5E1; font-size: 11px; font-weight: bold; }"
+        )
+        bpl.addWidget(self.team_summary_lbl)
+
+        self.board_scroll = QScrollArea()
+        self.board_scroll.setWidgetResizable(True)
+        self.board_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.board_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.board_grid_host = QWidget()
+        self.board_grid_host.setStyleSheet("background: transparent;")
+        self._board_grid_lay = QHBoxLayout(self.board_grid_host)
+        self._board_grid_lay.setContentsMargins(0, 0, 0, 0)
+        self._board_grid_lay.setSpacing(6)
+
+        # Left column: 我方
+        self.ally_col_frame = QFrame()
+        self.ally_col_frame.setStyleSheet(
+            "QFrame { background-color: rgba(15, 23, 42, 224); "
+            "border: 1px solid rgba(56, 189, 248, 72); border-radius: 8px; }"
+        )
+        self._ally_col_lay = QVBoxLayout(self.ally_col_frame)
+        self._ally_col_lay.setContentsMargins(7, 6, 7, 6)
+        self._ally_col_lay.setSpacing(4)
+        self.ally_hdr_lbl = QLabel("我方")
+        self.ally_hdr_lbl.setStyleSheet("border: none; background: transparent; color: #38BDF8; font-size: 11px; font-weight: bold;")
+        self._ally_col_lay.addWidget(self.ally_hdr_lbl)
+        self._ally_rows_wrap = QWidget()
+        self._ally_rows_wrap.setStyleSheet("background: transparent; border: none;")
+        self._ally_rows_lay = QVBoxLayout(self._ally_rows_wrap)
+        self._ally_rows_lay.setContentsMargins(0, 0, 0, 0)
+        self._ally_rows_lay.setSpacing(4)
+        self._ally_col_lay.addWidget(self._ally_rows_wrap)
+        self._ally_col_lay.addStretch(1)
+        self._board_grid_lay.addWidget(self.ally_col_frame, 1)
+
+        # Right column: 敌方
+        self.enemy_col_frame = QFrame()
+        self.enemy_col_frame.setStyleSheet(
+            "QFrame { background-color: rgba(15, 23, 42, 224); "
+            "border: 1px solid rgba(251, 113, 133, 72); border-radius: 8px; }"
+        )
+        self._enemy_col_lay = QVBoxLayout(self.enemy_col_frame)
+        self._enemy_col_lay.setContentsMargins(7, 6, 7, 6)
+        self._enemy_col_lay.setSpacing(4)
+        self.enemy_hdr_lbl = QLabel("敌方")
+        self.enemy_hdr_lbl.setStyleSheet("border: none; background: transparent; color: #FB7185; font-size: 11px; font-weight: bold;")
+        self._enemy_col_lay.addWidget(self.enemy_hdr_lbl)
+        self._enemy_rows_wrap = QWidget()
+        self._enemy_rows_wrap.setStyleSheet("background: transparent; border: none;")
+        self._enemy_rows_lay = QVBoxLayout(self._enemy_rows_wrap)
+        self._enemy_rows_lay.setContentsMargins(0, 0, 0, 0)
+        self._enemy_rows_lay.setSpacing(4)
+        self._enemy_col_lay.addWidget(self._enemy_rows_wrap)
+        self._enemy_col_lay.addStretch(1)
+        self._board_grid_lay.addWidget(self.enemy_col_frame, 1)
+
+        self.board_scroll.setWidget(self.board_grid_host)
+        bpl.addWidget(self.board_scroll, 1)
+
+        self.board_footer_lbl = QLabel(
+            "数据源：AramHex 公开查分（后台每 11.5 秒查 1 位新人，当日同人自动读本地缓存不重查） · 点任意玩家右侧「网页」可用 ARAMKit / Hexdata 手动查"
+        )
+        self.board_footer_lbl.setWordWrap(True)
+        self.board_footer_lbl.setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 10px; padding: 0 2px;")
+        bpl.addWidget(self.board_footer_lbl)
+
+        self.mode_stack.addWidget(self.board_page)
+
+        # --- Page 1: On-Demand Single-Player Official Web Page Viewer ---
+        self.web_page = QWidget()
+        wpl = QVBoxLayout(self.web_page)
+        wpl.setContentsMargins(0, 0, 0, 0)
+        wpl.setSpacing(5)
+
         bar = QFrame()
         bar.setStyleSheet(
             "QFrame { background-color: rgba(15, 23, 42, 234); "
-            "border: 1px solid rgba(45, 212, 191, 58); border-radius: 8px; }"
+            "border: 1px solid rgba(148, 163, 184, 58); border-radius: 8px; }"
         )
         bl = QVBoxLayout(bar)
         bl.setContentsMargins(8 if self._compact else 10, 5 if self._compact else 7, 8 if self._compact else 10, 5 if self._compact else 7)
@@ -652,10 +1353,6 @@ class EmbeddedRatingPanel(QWidget):
             row1.addWidget(btn)
 
         row1.addStretch(1)
-
-        self.status_lbl = QLabel("打开即自动加载")
-        self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
-        row1.addWidget(self.status_lbl)
         bl.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -673,30 +1370,16 @@ class EmbeddedRatingPanel(QWidget):
         self.id_edit.returnPressed.connect(self._on_submit_id)
         row2.addWidget(self.id_edit, 1)
 
-        btn_h = 26 if self._compact else 28
-        _btn_qss = (
-            "QPushButton { background-color: rgba(30, 41, 59, 230); "
-            "border: 1px solid rgba(148, 163, 184, 72); border-radius: 6px; "
-            "padding: 2px 8px; color: #E2E8F0; font-size: 11px; }"
-            "QPushButton:hover { background-color: rgba(51, 65, 85, 240); border-color: #2DD4BF; color: #FFFFFF; }"
-            "QPushButton:disabled { color: #64748B; border-color: rgba(148, 163, 184, 28); }"
-        )
-        _primary_qss = (
-            "QPushButton { background-color: rgba(13, 148, 136, 72); "
-            "border: 1px solid rgba(45, 212, 191, 165); border-radius: 6px; "
-            "padding: 2px 10px; color: #CCFBF1; font-size: 11px; font-weight: bold; }"
-            "QPushButton:hover { background-color: rgba(20, 184, 166, 115); color: #FFFFFF; }"
-        )
-
+        wb_h = 26 if self._compact else 28
         self.query_btn = QPushButton("查分")
-        self.query_btn.setFixedHeight(btn_h)
+        self.query_btn.setFixedHeight(wb_h)
         self.query_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.query_btn.setStyleSheet(_primary_qss)
         self.query_btn.clicked.connect(self._on_submit_id)
         row2.addWidget(self.query_btn)
 
         self.self_btn = QPushButton("查自己")
-        self.self_btn.setFixedHeight(btn_h)
+        self.self_btn.setFixedHeight(wb_h)
         self.self_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.self_btn.setStyleSheet(_btn_qss)
         self.self_btn.setToolTip("切回当前英雄联盟客户端登录的账号")
@@ -704,17 +1387,8 @@ class EmbeddedRatingPanel(QWidget):
         self.self_btn.setEnabled(False)
         row2.addWidget(self.self_btn)
 
-        self.slow_scan_btn = QPushButton("慢查全员")
-        self.slow_scan_btn.setFixedHeight(btn_h)
-        self.slow_scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.slow_scan_btn.setStyleSheet(_btn_qss)
-        self.slow_scan_btn.setToolTip("每 12.5 秒温和查 1 位本局玩家并把分数标到名片上（当日内本地持久缓存不重查，遇限流自动停止）")
-        self.slow_scan_btn.clicked.connect(self.toggle_slow_scan)
-        self.slow_scan_btn.hide()
-        row2.addWidget(self.slow_scan_btn)
-
         self.copy_btn = QPushButton("复制ID")
-        self.copy_btn.setFixedHeight(btn_h)
+        self.copy_btn.setFixedHeight(wb_h)
         self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.copy_btn.setStyleSheet(_btn_qss)
         self.copy_btn.setToolTip("复制当前 游戏名#编号（切到 Hexdata 时可直接粘贴）")
@@ -722,14 +1396,14 @@ class EmbeddedRatingPanel(QWidget):
         row2.addWidget(self.copy_btn)
 
         self.reload_btn = QPushButton("刷新")
-        self.reload_btn.setFixedHeight(btn_h)
+        self.reload_btn.setFixedHeight(wb_h)
         self.reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reload_btn.setStyleSheet(_btn_qss)
         self.reload_btn.clicked.connect(self.reload_current)
         row2.addWidget(self.reload_btn)
 
         self.ext_btn = QPushButton("浏览器")
-        self.ext_btn.setFixedHeight(btn_h)
+        self.ext_btn.setFixedHeight(wb_h)
         self.ext_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ext_btn.setStyleSheet(_btn_qss)
         self.ext_btn.setToolTip("在系统默认浏览器中打开当前查分页")
@@ -738,7 +1412,7 @@ class EmbeddedRatingPanel(QWidget):
 
         bl.addLayout(row2)
 
-        # Quick lobby player chips container (supports 1 flat row or 2 team rows: 我方 / 敌方)
+        # Quick lobby player chips container inside detail view
         self.quick_players_bar = QWidget()
         self.quick_players_bar.setStyleSheet("background: transparent; border: none;")
         self._quick_players_lay = QVBoxLayout(self.quick_players_bar)
@@ -747,20 +1421,9 @@ class EmbeddedRatingPanel(QWidget):
         self.quick_players_bar.hide()
         bl.addWidget(self.quick_players_bar)
 
-        # Familiar-player ("遇到过") banner shown whenever >=1 player in current lobby was met in a prior match
-        self.encounter_banner_lbl = QLabel("")
-        self.encounter_banner_lbl.setWordWrap(True)
-        self.encounter_banner_lbl.setStyleSheet(
-            "QLabel { background-color: rgba(124, 58, 237, 42); "
-            "border: 1px solid rgba(167, 139, 250, 125); border-radius: 6px; "
-            "padding: 3px 8px; color: #EDE9FE; font-size: 10px; }"
-        )
-        self.encounter_banner_lbl.hide()
-        bl.addWidget(self.encounter_banner_lbl)
+        wpl.addWidget(bar)
 
-        root.addWidget(bar)
-
-        # 2. Embedded View Host Container (QWebEngineView created lazily on first open)
+        # Embedded View Host Container (QWebEngineView created lazily ONLY when viewing web tab)
         self.view_host = QFrame()
         self.view_host.setStyleSheet(
             "QFrame { background-color: #0B1120; "
@@ -777,12 +1440,12 @@ class EmbeddedRatingPanel(QWidget):
         phl.setSpacing(8)
         phl.addStretch(1)
 
-        self.placeholder_title = QLabel("全服隐藏分内嵌查分")
+        self.placeholder_title = QLabel("单人全服隐藏分网页详情")
         self.placeholder_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder_title.setStyleSheet("color: #F8FAFC; font-size: 13px; font-weight: bold;")
         phl.addWidget(self.placeholder_title)
 
-        self.placeholder_desc = QLabel("正在准备内嵌网页视图，自动加载分数中…")
+        self.placeholder_desc = QLabel("点十人总览里任意玩家右侧「网页」，即可在这里直接打开官方详情页。")
         self.placeholder_desc.setWordWrap(True)
         self.placeholder_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder_desc.setStyleSheet("color: #94A3B8; font-size: 11px;")
@@ -797,9 +1460,40 @@ class EmbeddedRatingPanel(QWidget):
         phl.addStretch(1)
 
         self._host_lay.addWidget(self.placeholder_box, 1)
-        root.addWidget(self.view_host, 1)
+        wpl.addWidget(self.view_host, 1)
 
+        self.mode_stack.addWidget(self.web_page)
+
+        self._refresh_mode_styles()
         self._refresh_provider_styles()
+
+    def set_view_mode(self, mode: str, *, user_initiated: bool = False) -> None:
+        norm = "web" if str(mode or "").strip().lower() == "web" else "board"
+        if user_initiated:
+            self._notify_user_interacted()
+        self._view_mode = norm
+        self.mode_stack.setCurrentIndex(0 if norm == "board" else 1)
+        self._refresh_mode_styles()
+        if norm == "web":
+            self.load_current(force=(not self._loaded_once or self._web_view is None))
+
+    def _refresh_mode_styles(self) -> None:
+        _active_qss = (
+            "QPushButton { background-color: rgba(13, 148, 136, 85); "
+            "border: 1px solid rgba(45, 212, 191, 190); border-radius: 6px; "
+            "padding: 2px 10px; color: #FFFFFF; font-size: 11px; font-weight: bold; }"
+        )
+        _idle_qss = (
+            "QPushButton { background-color: rgba(30, 41, 59, 195); "
+            "border: 1px solid rgba(148, 163, 184, 52); border-radius: 6px; "
+            "padding: 2px 10px; color: #CBD5E1; font-size: 11px; }"
+            "QPushButton:hover { background-color: rgba(51, 65, 85, 230); border-color: #2DD4BF; color: #FFFFFF; }"
+        )
+        is_board = self._view_mode == "board"
+        self.mode_board_btn.setChecked(is_board)
+        self.mode_web_btn.setChecked(not is_board)
+        self.mode_board_btn.setStyleSheet(_active_qss if is_board else _idle_qss)
+        self.mode_web_btn.setStyleSheet(_idle_qss if is_board else _active_qss)
 
     def _on_provider_clicked(self, key: str) -> None:
         self._notify_user_interacted()
@@ -867,14 +1561,14 @@ class EmbeddedRatingPanel(QWidget):
             return False
 
     def _on_load_started(self) -> None:
-        if self._cleaned_up:
+        if self._cleaned_up or self._view_mode != "web":
             return
         spec = _PROVIDER_BY_KEY[self._provider]
-        self.status_lbl.setText(f"正在加载 {spec.short_label}…")
+        self.status_lbl.setText(f"正在加载 {spec.short_label} 详情页…")
         self.status_lbl.setStyleSheet("border: none; background: transparent; color: #7DD3FC; font-size: 11px;")
 
     def _on_load_progress(self, pct: int) -> None:
-        if self._cleaned_up:
+        if self._cleaned_up or self._view_mode != "web":
             return
         if 0 < pct < 100:
             self.status_lbl.setText(f"加载中 {pct}%…")
@@ -889,8 +1583,8 @@ class EmbeddedRatingPanel(QWidget):
             return
         spec = _PROVIDER_BY_KEY[self._provider]
         if ok:
-            id_note = f" · {self._active_riot_id}" if self._active_riot_id else ""
-            if not self._slow_scan_active:
+            if self._view_mode == "web":
+                id_note = f" · {self._active_riot_id}" if self._active_riot_id else ""
                 self.status_lbl.setText(f"已加载 · {spec.short_label}{id_note}")
                 self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
             if self._active_riot_id and spec.supports_direct_id and self._web_view is not None:
@@ -898,7 +1592,7 @@ class EmbeddedRatingPanel(QWidget):
                 self._dom_poll_riot_id = self._active_riot_id
                 self._dom_poll_provider = self._provider
                 self._dom_poll_timer.start(self._DOM_POLL_DELAY_MS)
-        else:
+        elif self._view_mode == "web":
             self.status_lbl.setText("加载失败，可点「刷新」或切换查分源")
             self.status_lbl.setStyleSheet("border: none; background: transparent; color: #FDA4AF; font-size: 11px;")
 
@@ -929,37 +1623,39 @@ class EmbeddedRatingPanel(QWidget):
             f"QPushButton:hover {{ background-color: rgba(13, 148, 136, 85); border-color: #2DD4BF; color: #FFFFFF; }}"
         )
 
-    def _apply_chip_badge(self, riot_id: str, badge_text: str) -> None:
-        meta = self._chip_meta.get(riot_id)
-        if meta is None:
-            return
-        btn, base_short, accent_border = meta
+    def _build_player_tooltip(self, riot_id: str, entry: dict[str, Any] | None, prior: dict[str, Any] | None) -> str:
         store = self._history_store()
-        prior = store.get_prior_encounter(
-            riot_id,
-            current_match_key=self._current_match_key,
-            self_riot_id=self._current_self_riot_id,
-            excluded_riot_ids=self._excluded_encounter_ids,
-        )
-        parts = [base_short]
-        if badge_text:
-            parts.append(badge_text)
-        if prior is not None:
-            parts.append(f"遇{prior['prior_count']}")
-        btn.setText("·".join(parts))
-        btn.setStyleSheet(self._chip_style_for(accent_border, encountered=(prior is not None)))
-
         today_s = _local_today_str()
         tip_parts = [riot_id]
-        if badge_text:
-            today_entry = store.get_today_score(self._provider, riot_id, today=today_s)
-            band_note = f"({today_entry['band']})" if (today_entry and today_entry.get("band")) else ""
-            tip_parts.append(f"今日分 {badge_text}{band_note}")
+        if entry is not None:
+            st = str(entry.get("status") or "ok")
+            badge = str(entry.get("badge") or "")
+            if st == "ok" and badge:
+                band_n = str(entry.get("band_name") or entry.get("band") or "")
+                top_s = _format_top_pct(entry.get("top_pct"))
+                reg = str(entry.get("region_name") or "")
+                games = entry.get("games")
+                bits = [f"今日分 {badge}"]
+                if band_n:
+                    bits.append(band_n)
+                if top_s:
+                    bits.append(top_s)
+                if reg:
+                    bits.append(reg)
+                if games:
+                    bits.append(f"近30天{games}局")
+                tip_parts.append(" · ".join(bits))
+            elif st == "low_sample":
+                g = entry.get("games")
+                tip_parts.append(f"样本较少（近30天{g}局）" if g is not None else "样本较少")
+            elif st == "no_data":
+                tip_parts.append("AramHex 暂无近30天大乱斗数据")
         else:
-            last_known = store.get_last_known_score(self._provider, riot_id)
+            last_known = store.get_last_known_score("aramhex", riot_id)
             if last_known and last_known.get("badge"):
                 when_s = _format_encounter_when(str(last_known.get("date") or ""), today_s)
                 tip_parts.append(f"上次分 {last_known['badge']}" + (f"({when_s})" if when_s else ""))
+
         if prior is not None:
             split_bits: list[str] = []
             if prior["ally_count"] > 0:
@@ -975,7 +1671,31 @@ class EmbeddedRatingPanel(QWidget):
             if last_detail:
                 enc_desc += f" · 上次{last_detail}"
             tip_parts.append(enc_desc)
-        btn.setToolTip(" · ".join(tip_parts) + "（点击查看完整详情）")
+        return " · ".join(tip_parts) + "（点「网页」查看完整详情）"
+
+    def _apply_chip_badge(self, riot_id: str, badge_text: str) -> None:
+        meta = self._chip_meta.get(riot_id)
+        if meta is None:
+            return
+        btn, base_short, accent_border = meta
+        store = self._history_store()
+        entry = store.get_today_score(self._provider, riot_id) or store.get_today_score("aramhex", riot_id)
+        if not badge_text and entry:
+            badge_text = str(entry.get("badge") or "")
+        prior = store.get_prior_encounter(
+            riot_id,
+            current_match_key=self._current_match_key,
+            self_riot_id=self._current_self_riot_id,
+            excluded_riot_ids=self._excluded_encounter_ids,
+        )
+        parts = [base_short]
+        if badge_text and badge_text != "无数据":
+            parts.append(badge_text)
+        if prior is not None:
+            parts.append(f"遇{prior['prior_count']}")
+        btn.setText("·".join(parts))
+        btn.setStyleSheet(self._chip_style_for(accent_border, encountered=(prior is not None)))
+        btn.setToolTip(self._build_player_tooltip(riot_id, entry, prior))
 
     def _refresh_encounter_banner(self) -> None:
         store = self._history_store()
@@ -998,30 +1718,325 @@ class EmbeddedRatingPanel(QWidget):
             last_desc = "".join(x for x in (when_cn, side_cn, champ_cn) if x)
             if last_desc:
                 detail_bits.append(f"上次{last_desc}")
-            score_entry = store.get_today_score(self._provider, rid, today=today_s) or store.get_last_known_score(
-                self._provider, rid
+            score_entry = (
+                store.get_today_score("aramhex", rid, today=today_s)
+                or store.get_today_score(self._provider, rid, today=today_s)
+                or store.get_last_known_score("aramhex", rid)
             )
-            if score_entry and score_entry.get("badge"):
+            if score_entry and score_entry.get("badge") and str(score_entry.get("status") or "ok") != "no_data":
                 b = str(score_entry["badge"])
                 detail_bits.append(f"{b}分" if b.isdigit() else b)
             items.append(f"{short_name}({'·'.join(detail_bits)})")
         if items:
-            self.encounter_banner_lbl.setText(f"⚡ 本局遇到熟人（{len(items)}人）：" + " ｜ ".join(items[:4]) + (" …" if len(items) > 4 else ""))
+            self.encounter_banner_lbl.setText(
+                f"⚡ 本局遇到路人熟人（{len(items)}人）："
+                + " ｜ ".join(items[:4])
+                + (" …" if len(items) > 4 else "")
+            )
             self.encounter_banner_lbl.show()
         else:
             self.encounter_banner_lbl.setText("")
             self.encounter_banner_lbl.hide()
 
-    def first_uncached_lobby_player(self) -> str:
-        """Return the first lobby player without today's cached score (prioritizing self)."""
-        ordered = list(self._lobby_order)
-        if self._current_self_riot_id and self._current_self_riot_id in ordered:
-            ordered.remove(self._current_self_riot_id)
-            ordered.insert(0, self._current_self_riot_id)
-        for rid in ordered:
-            if not self._get_cached_badge(self._provider, rid):
-                return rid
-        return ""
+    def _clear_layout_widgets(self, lay: QVBoxLayout) -> None:
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _rebuild_board_rows(self) -> None:
+        self._clear_layout_widgets(self._ally_rows_lay)
+        self._clear_layout_widgets(self._enemy_rows_lay)
+        self._board_rows.clear()
+
+        def _populate(lay: QVBoxLayout, players: list[tuple[str, str]], side: str) -> None:
+            seen: set[str] = set()
+            valid: list[tuple[str, str]] = []
+            for label, rid in players:
+                cid, gn, tl = normalize_riot_id(rid)
+                if not (gn and tl) or cid in seen:
+                    continue
+                seen.add(cid)
+                valid.append((label or cid, cid))
+            if not valid:
+                empty = QLabel("等待加载…" if self._lobby_order else "暂无对局玩家")
+                empty.setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 11px; padding: 14px 4px;")
+                empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                lay.addWidget(empty)
+                return
+
+            for label, cid in valid[:5]:
+                row_frame = QFrame()
+                rl = QHBoxLayout(row_frame)
+                rl.setContentsMargins(7, 5, 6, 5)
+                rl.setSpacing(6)
+
+                # Left: Hero + Name + Tags
+                left_box = QVBoxLayout()
+                left_box.setContentsMargins(0, 0, 0, 0)
+                left_box.setSpacing(1)
+                name_lbl = QLabel(label)
+                name_lbl.setStyleSheet("border: none; background: transparent; color: #F8FAFC; font-size: 11px; font-weight: bold;")
+                left_box.addWidget(name_lbl)
+                sub_lbl = QLabel(cid)
+                sub_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 9px;")
+                left_box.addWidget(sub_lbl)
+                rl.addLayout(left_box, 1)
+
+                # Middle: Score + Band Pill
+                mid_box = QVBoxLayout()
+                mid_box.setContentsMargins(0, 0, 0, 0)
+                mid_box.setSpacing(1)
+                mid_box.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                score_lbl = QLabel("排队中")
+                score_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+                mid_box.addWidget(score_lbl)
+                meta_lbl = QLabel("")
+                meta_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+                meta_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 9px;")
+                mid_box.addWidget(meta_lbl)
+                rl.addLayout(mid_box)
+
+                # Right: On-demand Webpage button
+                web_btn = QPushButton("网页")
+                web_btn.setFixedSize(36, 22)
+                web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                web_btn.setToolTip(f"在单人网页详情中查看 {cid}（支持切换 AramHex / ARAMKit / Hexdata）")
+                web_btn.setStyleSheet(
+                    "QPushButton { background-color: rgba(30, 41, 59, 210); "
+                    "border: 1px solid rgba(148, 163, 184, 60); border-radius: 5px; "
+                    "color: #CBD5E1; font-size: 10px; padding: 0; }"
+                    "QPushButton:hover { background-color: rgba(13, 148, 136, 110); border-color: #2DD4BF; color: #FFFFFF; }"
+                )
+                web_btn.clicked.connect(lambda _c=False, r=cid: self._open_player_web_detail(r))
+                rl.addWidget(web_btn)
+
+                lay.addWidget(row_frame)
+                self._board_rows[cid] = {
+                    "frame": row_frame,
+                    "name_lbl": name_lbl,
+                    "sub_lbl": sub_lbl,
+                    "score_lbl": score_lbl,
+                    "meta_lbl": meta_lbl,
+                    "web_btn": web_btn,
+                    "base_label": label,
+                    "side": side,
+                }
+
+        _populate(self._ally_rows_lay, self._ally_players, "ally")
+        _populate(self._enemy_rows_lay, self._enemy_players, "enemy")
+
+    def _open_player_web_detail(self, riot_id: str) -> None:
+        self._notify_user_interacted()
+        self.set_view_mode("web", user_initiated=False)
+        self.lookup_riot_id(riot_id, user_initiated=True)
+
+    def _on_batch_updated(self) -> None:
+        if self._cleaned_up:
+            return
+        self._refresh_board_view()
+        for rid in list(self._chip_meta.keys()):
+            self._apply_chip_badge(rid, self._get_cached_badge("aramhex", rid))
+        self._refresh_encounter_banner()
+
+    def _refresh_board_view(self) -> None:
+        store = self._history_store()
+        st = self._batch_fetcher.snapshot_state()
+        cur_query_rid = str(st.get("current_riot_id") or "")
+        queued_set = set(st.get("queued") or ())
+        transient_errs: dict[str, str] = st.get("transient_errors") or {}
+        rate_limited = bool(st.get("rate_limited"))
+        rate_limit_msg = str(st.get("rate_limit_msg") or "")
+
+        ally_scores: list[int] = []
+        enemy_scores: list[int] = []
+        ally_total = 0
+        enemy_total = 0
+        done_count = 0
+
+        for cid, row in self._board_rows.items():
+            side = row["side"]
+            if side == "ally":
+                ally_total += 1
+            else:
+                enemy_total += 1
+
+            entry = store.get_today_score("aramhex", cid) or store.get_today_score(self._provider, cid)
+            prior = store.get_prior_encounter(
+                cid,
+                current_match_key=self._current_match_key,
+                self_riot_id=self._current_self_riot_id,
+                excluded_riot_ids=self._excluded_encounter_ids,
+            )
+            is_self = bool(self._current_self_riot_id and cid.casefold() == self._current_self_riot_id.casefold())
+            is_querying = cid == cur_query_rid
+
+            # Card border & background
+            if prior is not None:
+                row["frame"].setStyleSheet(
+                    "QFrame { background-color: rgba(88, 28, 135, 78); "
+                    "border: 1px solid rgba(196, 181, 253, 175); border-radius: 7px; }"
+                )
+            elif is_querying:
+                row["frame"].setStyleSheet(
+                    "QFrame { background-color: rgba(13, 148, 136, 46); "
+                    "border: 1px solid rgba(45, 212, 191, 165); border-radius: 7px; }"
+                )
+            elif is_self:
+                row["frame"].setStyleSheet(
+                    "QFrame { background-color: rgba(14, 116, 144, 52); "
+                    "border: 1px solid rgba(56, 189, 248, 130); border-radius: 7px; }"
+                )
+            else:
+                row["frame"].setStyleSheet(
+                    "QFrame { background-color: rgba(30, 41, 59, 175); "
+                    "border: 1px solid rgba(148, 163, 184, 38); border-radius: 7px; }"
+                )
+
+            # Name & subtitle
+            name_text = str(row["base_label"])
+            tags: list[str] = []
+            if is_self:
+                tags.append("我")
+            if prior is not None:
+                tags.append(f"遇{prior['prior_count']}")
+            if tags:
+                name_text = f"{name_text}  [{'·'.join(tags)}]"
+            row["name_lbl"].setText(name_text)
+
+            if prior is not None:
+                side_cn = "队友" if prior["last_side"] == "ally" else ("对手" if prior["last_side"] == "enemy" else "")
+                when_cn = _format_encounter_when(prior["last_date"], _local_today_str())
+                row["sub_lbl"].setText(f"熟人 · 上次{when_cn}{side_cn}{prior['last_champ']}".strip())
+                row["sub_lbl"].setStyleSheet("border: none; background: transparent; color: #DDD6FE; font-size: 9px;")
+            else:
+                row["sub_lbl"].setText(cid)
+                row["sub_lbl"].setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 9px;")
+
+            # Score & band pill
+            if entry is not None:
+                done_count += 1
+                status = str(entry.get("status") or "ok")
+                score_val = entry.get("score")
+                if score_val is None and str(entry.get("badge") or "").isdigit():
+                    score_val = int(entry["badge"])
+                if status == "ok":
+                    if score_val is not None:
+                        if side == "ally":
+                            ally_scores.append(int(score_val))
+                        else:
+                            enemy_scores.append(int(score_val))
+                    band_key = str(entry.get("band") or "").lower()
+                    band_name = str(entry.get("band_name") or "").strip()
+                    fg, _bg, _bd = _BAND_COLORS.get(band_key, ("#5EEAD4", "", ""))
+                    badge_s = str(entry.get("badge") or "")
+                    score_txt = f"{badge_s} 分" if badge_s.isdigit() else badge_s
+                    if band_name:
+                        score_txt = f"{score_txt} · {band_name}"
+                    row["score_lbl"].setText(score_txt)
+                    row["score_lbl"].setStyleSheet(
+                        f"border: none; background: transparent; color: {fg}; font-size: 12px; font-weight: bold;"
+                    )
+                    meta_bits: list[str] = []
+                    top_s = _format_top_pct(entry.get("top_pct"))
+                    if top_s:
+                        meta_bits.append(top_s)
+                    if entry.get("games"):
+                        meta_bits.append(f"{entry['games']}局")
+                    if entry.get("region_name"):
+                        meta_bits.append(str(entry["region_name"]))
+                    row["meta_lbl"].setText(" · ".join(meta_bits) if meta_bits else "今日已缓存")
+                elif status == "low_sample":
+                    row["score_lbl"].setText("样本较少")
+                    row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 11px; font-weight: bold;")
+                    g = entry.get("games")
+                    row["meta_lbl"].setText(f"近30天 {g} 局" if g is not None else "对局不足")
+                else:
+                    row["score_lbl"].setText("暂无数据")
+                    row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 11px;")
+                    row["meta_lbl"].setText("近30天无记录")
+            elif is_querying:
+                row["score_lbl"].setText("查询中…")
+                row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px; font-weight: bold;")
+                row["meta_lbl"].setText("正在请求 AramHex")
+            elif cid in transient_errs:
+                row["score_lbl"].setText("网络异常")
+                row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #FDA4AF; font-size: 10px;")
+                row["meta_lbl"].setText("点右侧网页可手查")
+            elif rate_limited:
+                row["score_lbl"].setText("今日额度满")
+                row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 10px;")
+                row["meta_lbl"].setText("点网页切 ARAMKit")
+            elif cid in queued_set:
+                row["score_lbl"].setText("排队中")
+                row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 10px;")
+                row["meta_lbl"].setText("自动依次查询")
+            else:
+                row["score_lbl"].setText("未查询")
+                row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 10px;")
+                row["meta_lbl"].setText("点「自动查全员」")
+
+            row["frame"].setToolTip(self._build_player_tooltip(cid, entry, prior))
+
+        # Team headers & summary strip
+        ally_avg = int(round(sum(ally_scores) / len(ally_scores))) if ally_scores else 0
+        enemy_avg = int(round(sum(enemy_scores) / len(enemy_scores))) if enemy_scores else 0
+        self.ally_hdr_lbl.setText(
+            f"我方（{ally_total}人）" + (f" · 均分 {ally_avg}" if ally_avg > 0 else "")
+        )
+        self.enemy_hdr_lbl.setText(
+            f"敌方（{enemy_total}人）" + (f" · 均分 {enemy_avg}" if enemy_avg > 0 else "")
+        )
+
+        total_players = len(self._board_rows)
+        if total_players == 0:
+            self.team_summary_lbl.setText("等待对局 10 人信息 · 进选人 / 读条 / 局内后自动后台查完全员隐藏分")
+        else:
+            parts: list[str] = [f"本局已查 {done_count}/{total_players}"]
+            if ally_avg > 0 and enemy_avg > 0:
+                diff = ally_avg - enemy_avg
+                sign = "+" if diff >= 0 else ""
+                parts.append(f"我方均分 {ally_avg} vs 敌方均分 {enemy_avg}（{sign}{diff}）")
+            elif ally_avg > 0:
+                parts.append(f"我方均分 {ally_avg}")
+            elif enemy_avg > 0:
+                parts.append(f"敌方均分 {enemy_avg}")
+            if rate_limited:
+                parts.append(f"⚠ {rate_limit_msg or 'AramHex 今日额度已满'}")
+            elif st["active"]:
+                cur_short = cur_query_rid.split("#", 1)[0] if cur_query_rid else ""
+                if cur_short:
+                    parts.append(f"正在查 {cur_short}…")
+                else:
+                    w = int(round(float(st.get("next_wait_s") or 0.0)))
+                    parts.append(f"{max(1, w)}秒后查下一位")
+            elif done_count >= total_players:
+                parts.append("全部完成（当日缓存生效）")
+            self.team_summary_lbl.setText("  ·  ".join(parts))
+
+        # Top status pill (when on board view) & toggle button
+        if self._view_mode == "board":
+            if rate_limited:
+                self.status_lbl.setText(f"{rate_limit_msg or 'AramHex 触发限流/上限'} · 点右侧网页可切其他源")
+                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 11px;")
+            elif total_players == 0:
+                self.status_lbl.setText("进局自动查全员 10 人（当日同人不重查）")
+                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
+            elif st["active"]:
+                self.status_lbl.setText(f"后台查全员 {done_count}/{total_players}（每 11.5 秒查 1 位防限流）")
+                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #7DD3FC; font-size: 11px;")
+            elif done_count >= total_players:
+                self.status_lbl.setText(f"✅ 本局 {total_players}/{total_players} 今日均已查完")
+                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
+            elif st["paused"]:
+                self.status_lbl.setText(f"已暂停自动查分 ({done_count}/{total_players})")
+                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 11px;")
+            else:
+                self.status_lbl.setText(f"已查 {done_count}/{total_players} · 点「自动查全员」继续")
+                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 11px;")
+
+        self._sync_slow_scan_button()
 
     def _poll_rendered_score(self) -> None:
         if self._cleaned_up or self._web_view is None:
@@ -1062,12 +2077,14 @@ class EmbeddedRatingPanel(QWidget):
             badge = score_txt.replace("分", "")
             self._set_cached_badge(provider, riot_id, badge, band=band_txt)
             self._apply_chip_badge(riot_id, badge)
+            self._refresh_board_view()
             self._refresh_encounter_banner()
             return
 
         if warn_txt:
             self._set_cached_badge(provider, riot_id, "少局")
             self._apply_chip_badge(riot_id, "少局")
+            self._refresh_board_view()
             self._refresh_encounter_banner()
             return
 
@@ -1076,13 +2093,12 @@ class EmbeddedRatingPanel(QWidget):
             self._dom_poll_timer.start(self._DOM_POLL_DELAY_MS)
 
     def _sync_slow_scan_button(self) -> None:
-        spec = _PROVIDER_BY_KEY[self._provider]
-        can_scan = bool(spec.supports_direct_id and len(self._lobby_order) > 1)
-        self.slow_scan_btn.setVisible(can_scan)
-        if not can_scan:
+        has_lobby = len(self._lobby_order) > 0
+        self.slow_scan_btn.setVisible(has_lobby)
+        if not has_lobby:
             return
-        if self._slow_scan_active:
-            self.slow_scan_btn.setText("暂停慢查")
+        if self._batch_fetcher.is_active:
+            self.slow_scan_btn.setText("暂停查分")
             self.slow_scan_btn.setStyleSheet(
                 "QPushButton { background-color: rgba(217, 119, 6, 65); "
                 "border: 1px solid #F59E0B; border-radius: 6px; "
@@ -1090,7 +2106,7 @@ class EmbeddedRatingPanel(QWidget):
                 "QPushButton:hover { background-color: rgba(217, 119, 6, 110); color: #FFFFFF; }"
             )
         else:
-            self.slow_scan_btn.setText("慢查全员")
+            self.slow_scan_btn.setText("自动查全员")
             self.slow_scan_btn.setStyleSheet(
                 "QPushButton { background-color: rgba(13, 148, 136, 52); "
                 "border: 1px solid rgba(45, 212, 191, 140); border-radius: 6px; "
@@ -1098,67 +2114,22 @@ class EmbeddedRatingPanel(QWidget):
                 "QPushButton:hover { background-color: rgba(20, 184, 166, 98); color: #FFFFFF; }"
             )
 
-    @property
-    def is_slow_scan_active(self) -> bool:
-        return self._slow_scan_active
-
     def start_slow_scan(self, *, auto: bool = False) -> bool:
-        """Gently step through uncached lobby players one by one (12.5s interval, zero burst)."""
-        spec = _PROVIDER_BY_KEY[self._provider]
-        if not spec.supports_direct_id or not self._lobby_order:
+        """Start or resume the gentle 1-by-1 background 10-player AramHex queue."""
+        if not self._lobby_order:
             return False
-        queue: list[str] = []
-        cached_count = 0
-        # Prioritize current user first, then remaining lobby players in order
-        ordered = list(self._lobby_order)
-        if self._current_self_riot_id and self._current_self_riot_id in ordered:
-            ordered.remove(self._current_self_riot_id)
-            ordered.insert(0, self._current_self_riot_id)
-        for rid in ordered:
-            cached = self._get_cached_badge(self._provider, rid)
-            if cached:
-                self._apply_chip_badge(rid, cached)
-                cached_count += 1
-            else:
-                queue.append(rid)
-
-        self._slow_scan_total = len(ordered)
-        self._slow_scan_done = cached_count
-        self._slow_scan_queue = queue
-        if not queue:
-            self._slow_scan_active = False
-            self._slow_scan_timer.stop()
-            self._sync_slow_scan_button()
-            self.status_lbl.setText(f"本局 {self._slow_scan_total}/{self._slow_scan_total} 今日已缓存（免重查）")
-            self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
-            return False
-
-        self._slow_scan_active = True
-        self._sync_slow_scan_button()
-        # If the first queued player is ALREADY loaded right now, wait 12.5s before moving to the next one
-        if self._loaded_once and queue[0] == self._active_riot_id:
-            self._slow_scan_queue.pop(0)
-            self._slow_scan_done += 1
-            if not self._slow_scan_queue:
-                self.stop_slow_scan(reason=f"已完成本局慢查 ({self._slow_scan_done}/{self._slow_scan_total})")
-                return True
-            self.status_lbl.setText(
-                f"慢查 {self._slow_scan_done}/{self._slow_scan_total} · {self.SLOW_SCAN_INTERVAL_MS // 1000}秒后查下一位"
-            )
-            self.status_lbl.setStyleSheet("border: none; background: transparent; color: #7DD3FC; font-size: 11px;")
-            self._slow_scan_timer.start(self.SLOW_SCAN_INTERVAL_MS)
-        else:
-            if auto:
-                # Delay slightly on auto-start so initial render finishes calmly
-                self._slow_scan_timer.start(1500)
-            else:
-                self._step_slow_scan()
-        return True
+        self._batch_fetcher.set_targets(
+            self._lobby_order,
+            match_key=self._current_match_key,
+            self_riot_id=self._current_self_riot_id,
+            auto_start=False,
+        )
+        ok = self._batch_fetcher.start(reset_rate_limit=(not auto))
+        self._refresh_board_view()
+        return ok
 
     def stop_slow_scan(self, *, reason: str = "") -> None:
-        self._slow_scan_active = False
-        self._slow_scan_timer.stop()
-        self._slow_scan_queue.clear()
+        self._batch_fetcher.pause()
         self._sync_slow_scan_button()
         if reason:
             self.status_lbl.setText(reason)
@@ -1170,38 +2141,21 @@ class EmbeddedRatingPanel(QWidget):
 
     def toggle_slow_scan(self) -> None:
         self._notify_user_interacted()
-        if self._slow_scan_active:
-            self.stop_slow_scan(reason=f"已暂停慢查 ({self._slow_scan_done}/{self._slow_scan_total})")
+        if self._batch_fetcher.is_active:
+            self.stop_slow_scan()
         else:
             self.start_slow_scan(auto=False)
 
-    def _step_slow_scan(self) -> None:
-        if self._cleaned_up or not self._slow_scan_active:
-            return
-        while self._slow_scan_queue:
-            nxt = self._slow_scan_queue.pop(0)
-            cached = self._get_cached_badge(self._provider, nxt)
-            if cached:
-                self._apply_chip_badge(nxt, cached)
-                self._slow_scan_done += 1
-                continue
-            self._slow_scan_done += 1
-            self._active_riot_id = nxt
-            self.id_edit.setText(nxt)
-            self.load_current(force=True)
-            if self._slow_scan_queue:
-                self.status_lbl.setText(
-                    f"慢查 {self._slow_scan_done}/{self._slow_scan_total} · {nxt.split('#', 1)[0]}（{self.SLOW_SCAN_INTERVAL_MS // 1000}秒后下一位）"
-                )
-                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #7DD3FC; font-size: 11px;")
-                self._slow_scan_timer.start(self.SLOW_SCAN_INTERVAL_MS)
-            else:
-                self._slow_scan_active = False
-                self._sync_slow_scan_button()
-                self.status_lbl.setText(f"本局慢查完成 ({self._slow_scan_done}/{self._slow_scan_total})")
-                self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
-            return
-        self.stop_slow_scan(reason=f"本局慢查完成 ({self._slow_scan_done}/{self._slow_scan_total})")
+    def first_uncached_lobby_player(self) -> str:
+        """Return the first lobby player without today's cached score (prioritizing self)."""
+        ordered = list(self._lobby_order)
+        if self._current_self_riot_id and self._current_self_riot_id in ordered:
+            ordered.remove(self._current_self_riot_id)
+            ordered.insert(0, self._current_self_riot_id)
+        for rid in ordered:
+            if not self._get_cached_badge("aramhex", rid) and not self._get_cached_badge(self._provider, rid):
+                return rid
+        return ""
 
     def set_excluded_encounter_ids(self, riot_ids: Iterable[str]) -> None:
         """Exclude local LCU friends & premade lobby members from '遇到过' badges (score lookup stays unaffected)."""
@@ -1216,11 +2170,12 @@ class EmbeddedRatingPanel(QWidget):
         self._excluded_encounter_ids = new_set
         if self._chip_meta:
             for rid in list(self._chip_meta.keys()):
-                self._apply_chip_badge(rid, self._get_cached_badge(self._provider, rid))
-            self._refresh_encounter_banner()
+                self._apply_chip_badge(rid, self._get_cached_badge("aramhex", rid))
+        self._refresh_board_view()
+        self._refresh_encounter_banner()
 
     def set_current_riot_id(self, riot_id: str, *, auto_load_if_visible: bool = True) -> None:
-        """Update the locally detected LCU Riot ID; auto-loads if user hasn't queried someone else."""
+        """Update the locally detected LCU Riot ID."""
         canonical, game_name, tag_line = normalize_riot_id(riot_id)
         if not (game_name and tag_line):
             return
@@ -1237,8 +2192,9 @@ class EmbeddedRatingPanel(QWidget):
                 self.load_current()
         if self._chip_meta:
             for rid in list(self._chip_meta.keys()):
-                self._apply_chip_badge(rid, self._get_cached_badge(self._provider, rid))
-            self._refresh_encounter_banner()
+                self._apply_chip_badge(rid, self._get_cached_badge("aramhex", rid))
+        self._refresh_board_view()
+        self._refresh_encounter_banner()
 
     def _clear_quick_players(self) -> None:
         while self._quick_players_lay.count():
@@ -1294,7 +2250,7 @@ class EmbeddedRatingPanel(QWidget):
             self._chip_meta[canonical] = (btn, short, accent_border)
             if canonical not in self._lobby_order:
                 self._lobby_order.append(canonical)
-            self._apply_chip_badge(canonical, self._get_cached_badge(self._provider, canonical))
+            self._apply_chip_badge(canonical, self._get_cached_badge("aramhex", canonical))
 
         rl.addStretch(1)
         self._quick_players_lay.addWidget(row_w)
@@ -1302,32 +2258,12 @@ class EmbeddedRatingPanel(QWidget):
 
     def _on_quick_chip_clicked(self, riot_id: str) -> None:
         self._notify_user_interacted()
-        if self._slow_scan_active:
-            self.stop_slow_scan()
+        self.set_view_mode("web", user_initiated=False)
         self.lookup_riot_id(riot_id, user_initiated=True)
 
     def set_lobby_players(self, players: list[tuple[str, str]], *, match_key: str = "") -> None:
-        """Populate a single flat row of clickable lobby chips: list of (display_label, riot_id)."""
-        self._current_match_key = str(match_key or "").strip()
-        if self._current_match_key:
-            self._history_store().record_match_encounters(
-                self._current_match_key,
-                players,
-                [],
-                self_riot_id=self._current_self_riot_id,
-                excluded_riot_ids=self._excluded_encounter_ids,
-            )
-        self._clear_quick_players()
-        added = self._add_player_chip_row(
-            "本局快查:",
-            players,
-            accent_border="rgba(148, 163, 184, 62)",
-            accent_text="#94A3B8",
-            limit=8,
-        )
-        self.quick_players_bar.setVisible(added > 0)
-        self._refresh_encounter_banner()
-        self._sync_slow_scan_button()
+        """Populate a single flat row of clickable lobby chips and queue background 10-player lookup."""
+        self.set_lobby_teams(players, [], match_key=match_key)
 
     def set_lobby_teams(
         self,
@@ -1336,46 +2272,54 @@ class EmbeddedRatingPanel(QWidget):
         *,
         match_key: str = "",
     ) -> None:
-        """Populate two team-colored rows (我方 cyan / 敌方 rose) of clickable 10-player lookup chips."""
+        """Populate 10-player board + detail chips and auto-start gentle background 1-by-1 AramHex lookup."""
         self._current_match_key = str(match_key or "").strip()
+        self._ally_players = list(allies or ())
+        self._enemy_players = list(enemies or ())
         if self._current_match_key:
             self._history_store().record_match_encounters(
                 self._current_match_key,
-                allies,
-                enemies,
+                self._ally_players,
+                self._enemy_players,
                 self_riot_id=self._current_self_riot_id,
                 excluded_riot_ids=self._excluded_encounter_ids,
             )
         self._clear_quick_players()
         n1 = self._add_player_chip_row(
             "我方:",
-            allies,
+            self._ally_players,
             accent_border="rgba(56, 189, 248, 95)",
             accent_text="#38BDF8",
             limit=5,
         )
         n2 = self._add_player_chip_row(
             "敌方:",
-            enemies,
+            self._enemy_players,
             accent_border="rgba(251, 113, 133, 95)",
             accent_text="#FB7185",
             limit=5,
         )
         self.quick_players_bar.setVisible((n1 + n2) > 0)
+        self._rebuild_board_rows()
+        if self._lobby_order:
+            self._batch_fetcher.set_targets(
+                self._lobby_order,
+                match_key=self._current_match_key,
+                self_riot_id=self._current_self_riot_id,
+                auto_start=True,
+            )
+        self._refresh_board_view()
         self._refresh_encounter_banner()
         self._sync_slow_scan_button()
 
     def set_provider(self, provider_key: str, *, load_now: bool = True, emit_prefs: bool = True) -> None:
         norm = normalize_provider_key(provider_key)
         changed = norm != self._provider
-        if changed and self._slow_scan_active:
-            self.stop_slow_scan()
         self._provider = norm
         self._refresh_provider_styles()
         for rid in list(self._chip_meta.keys()):
             self._apply_chip_badge(rid, self._get_cached_badge(self._provider, rid))
         self._refresh_encounter_banner()
-        self._sync_slow_scan_button()
         if changed and emit_prefs and self._on_prefs_changed is not None:
             self._on_prefs_changed(self._provider, self._active_riot_id)
         if load_now:
@@ -1388,6 +2332,7 @@ class EmbeddedRatingPanel(QWidget):
         self._active_riot_id = canonical
         if user_initiated:
             self._user_manually_queried = True
+            self.set_view_mode("web", user_initiated=False)
         self.id_edit.setText(canonical)
         if emit_prefs and self._on_prefs_changed is not None:
             self._on_prefs_changed(self._provider, self._active_riot_id)
@@ -1397,22 +2342,22 @@ class EmbeddedRatingPanel(QWidget):
         self._user_manually_queried = False
 
     def ensure_loaded(self) -> None:
-        """Lazily create embedded WebView and automatically load current URL once visible."""
+        """Prepare URL state; lazily instantiates QWebEngineView only when the user is on the web detail view."""
         if not self._loaded_once:
             self.load_current(force=True)
-        elif self._web_view is None and is_webengine_supported():
+        elif self._view_mode == "web" and self._web_view is None and is_webengine_supported():
             self.load_current(force=True)
 
     def load_current(self, *, force: bool = False) -> str:
         url = build_rating_url(self._provider, self._active_riot_id)
-        if not force and self._loaded_once and url == self._last_loaded_url:
+        if not force and self._loaded_once and url == self._last_loaded_url and (self._view_mode != "web" or self._web_view is not None):
             return url
         self._last_loaded_url = url
         self._loaded_once = True
 
         spec = _PROVIDER_BY_KEY[self._provider]
-        if self._ensure_web_view() and self._web_view is not None:
-            # AramHex parses location.hash once on initial load; navigate via about:blank when only the hash changed
+        # Keep QWebEngineView completely dormant on the 10-player board tab (zero single-person page flickering!)
+        if self._view_mode == "web" and self._ensure_web_view() and self._web_view is not None:
             cur_url = self._web_view.url().toString()
             if self._provider == "aramhex" and cur_url.startswith(spec.base_url) and cur_url != url:
                 self._pending_nav_url = url
@@ -1423,12 +2368,13 @@ class EmbeddedRatingPanel(QWidget):
         else:
             self.placeholder_title.setText(f"{spec.label} · {self._active_riot_id or '未填账号'}")
             self.placeholder_desc.setText(f"{spec.hint}\n目标页面：{url}")
-            self.status_lbl.setText("已就绪（外部浏览器兜底）")
+            if self._view_mode == "web":
+                self.status_lbl.setText("已就绪（外部浏览器兜底）")
         return url
 
     def reload_current(self) -> None:
         self._notify_user_interacted()
-        if self._web_view is not None:
+        if self._web_view is not None and self._view_mode == "web":
             self._web_view.reload()
         else:
             self.load_current(force=True)
@@ -1486,12 +2432,11 @@ class EmbeddedRatingPanel(QWidget):
                 cb.setText(text)
 
     def shutdown_webview(self) -> None:
-        """Destroy WebEngineView -> WebEnginePage in strict Qt6 order (shared profile released at app exit)."""
+        """Disconnect batch listener and destroy WebEngineView -> WebEnginePage in strict Qt6 order."""
         if self._cleaned_up:
             return
         self._cleaned_up = True
-        self._slow_scan_active = False
-        self._slow_scan_timer.stop()
+        self._batch_fetcher.remove_listener(self._batch_listener)
         self._dom_poll_timer.stop()
         view = self._web_view
         page = self._web_page
@@ -1513,10 +2458,10 @@ class EmbeddedRatingPanel(QWidget):
 
 
 class InGameRatingOverlay(QWidget):
-    """Frameless topmost in-game overlay that auto-loads hidden MMR on game entry without Alt-Tab."""
+    """Frameless topmost in-game 10-player hidden MMR scoreboard that finishes querying quietly in background."""
 
-    DEFAULT_W = 680
-    DEFAULT_H = 520
+    DEFAULT_W = 720
+    DEFAULT_H = 445
     AUTO_HIDE_GAME_TIME_S = 95.0
     USER_INTERACTION_GRACE_S = 20.0
 
@@ -1528,6 +2473,7 @@ class InGameRatingOverlay(QWidget):
         on_prefs_changed: Callable[[str, str], None] | None = None,
         on_closed_by_user: Callable[[], None] | None = None,
         on_request_restore_game_focus: Callable[[], None] | None = None,
+        batch_fetcher: AramHexBatchFetcher | None = None,
     ) -> None:
         super().__init__()
         self._on_closed_by_user = on_closed_by_user
@@ -1540,7 +2486,6 @@ class InGameRatingOverlay(QWidget):
         self._dismissed_for_match: bool = False
         self._shown_for_match: bool = False
         self._hidden_by_game_unfocus: bool = False
-        self._slow_scan_started_for_match: bool = False
         self._last_interaction_mono: float = 0.0
 
         self.setWindowFlags(
@@ -1561,7 +2506,7 @@ class InGameRatingOverlay(QWidget):
         self.shell.setObjectName("InGameRatingShell")
         self.shell.setStyleSheet(
             "QFrame#InGameRatingShell { "
-            "background-color: rgba(11, 17, 32, 244); "
+            "background-color: rgba(11, 17, 32, 246); "
             "border: 1px solid rgba(45, 212, 191, 130); "
             "border-top: 2px solid #2DD4BF; "
             "border-radius: 10px; }"
@@ -1579,13 +2524,13 @@ class InGameRatingOverlay(QWidget):
         hdr.setContentsMargins(2, 0, 2, 0)
         hdr.setSpacing(6)
 
-        self.title_lbl = QLabel("◈ 局内隐藏分（免切屏直看）")
+        self.title_lbl = QLabel("◈ 局内十人隐藏分（自动后台查全员）")
         self.title_lbl.setStyleSheet(
             "border: none; background: transparent; color: #F8FAFC; font-size: 12px; font-weight: bold;"
         )
         hdr.addWidget(self.title_lbl)
 
-        self.phase_hint_lbl = QLabel("读条/开局自动加载 · 当日同人不重查 · 遇过熟人自动标出")
+        self.phase_hint_lbl = QLabel("收起后后台继续查完全员 · 当日同人不重查 · 路人熟人自动标紫")
         self.phase_hint_lbl.setStyleSheet(
             "border: none; background: transparent; color: #94A3B8; font-size: 10px;"
         )
@@ -1594,7 +2539,7 @@ class InGameRatingOverlay(QWidget):
         self.close_btn = QPushButton("收起 ×")
         self.close_btn.setFixedHeight(22)
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_btn.setToolTip("收起局内隐藏分窗（随时可在右侧十人雷达重新打开）")
+        self.close_btn.setToolTip("收起窗口（后台会继续查完剩余玩家，随时点右侧「隐藏分」即可重看全员）")
         self.close_btn.setStyleSheet(
             "QPushButton { background-color: rgba(30, 41, 59, 215); "
             "border: 1px solid rgba(148, 163, 184, 65); border-radius: 5px; "
@@ -1611,6 +2556,7 @@ class InGameRatingOverlay(QWidget):
             compact=True,
             on_prefs_changed=on_prefs_changed,
             on_user_interacted=self._mark_user_interacted,
+            batch_fetcher=batch_fetcher,
             parent=self.shell,
         )
         sl.addWidget(self.panel, 1)
@@ -1641,15 +2587,14 @@ class InGameRatingOverlay(QWidget):
         self._shown_for_match = False
         self._auto_opened = False
         self._hidden_by_game_unfocus = False
-        self._slow_scan_started_for_match = False
         self._last_interaction_mono = 0.0
-        self.panel.stop_slow_scan()
         self.panel.reset_manual_query_flag()
+        self.panel.set_view_mode("board", user_initiated=False)
         if self.isVisible():
             self.hide()
 
     def hide_for_game_unfocus(self) -> None:
-        """Temporarily hide when player Alt-Tabs out of LoL so it restores cleanly on return."""
+        """Temporarily hide when player Alt-Tabs out of LoL (background 10-player lookup keeps running)."""
         if self.isVisible():
             self._hidden_by_game_unfocus = True
             self.hide()
@@ -1671,15 +2616,6 @@ class InGameRatingOverlay(QWidget):
         match_key: str = "",
     ) -> None:
         self.panel.set_lobby_teams(allies, enemies, match_key=match_key)
-        if (
-            self.isVisible()
-            and self._auto_opened
-            and not self._slow_scan_started_for_match
-            and self.panel.has_live_webengine
-            and len(self.panel._lobby_order) > 1
-        ):
-            self._slow_scan_started_for_match = True
-            self.panel.start_slow_scan(auto=True)
 
     def set_current_riot_id(self, riot_id: str) -> None:
         self.panel.set_current_riot_id(riot_id, auto_load_if_visible=self.isVisible())
@@ -1694,8 +2630,8 @@ class InGameRatingOverlay(QWidget):
         if scr is None:
             return
         avail: QRect = scr.availableGeometry()
-        w = min(self.DEFAULT_W, max(480, avail.width() - 80))
-        h = min(self.DEFAULT_H, max(380, avail.height() - 100))
+        w = min(self.DEFAULT_W, max(540, avail.width() - 80))
+        h = min(self.DEFAULT_H, max(360, avail.height() - 100))
         self.resize(w, h)
         # Anchor cleanly near left-upper side so it avoids center cards and right-edge build drawer
         x = avail.left() + 26
@@ -1710,15 +2646,15 @@ class InGameRatingOverlay(QWidget):
         auto_popup: bool = False,
         phase_hint: str = "",
     ) -> None:
-        """Display overlay over the game and immediately load the requested (or local) Riot ID."""
+        """Display the 10-player board (or single-player detail if riot_id is given) over the game."""
         if auto_popup and self._dismissed_for_match:
             return
         if phase_hint:
             self.phase_hint_lbl.setText(phase_hint)
         elif auto_popup:
-            self.phase_hint_lbl.setText("读条/开局自动加载 · 当日同人不重查 · 遇过熟人自动标出")
+            self.phase_hint_lbl.setText("后台自动逐个查完 10 人 · 收起后继续查询 · 路人熟人自动标紫")
         else:
-            self.phase_hint_lbl.setText("点上方我方/敌方名片可切换查分 · 紫色名片为之前遇到过的熟人")
+            self.phase_hint_lbl.setText("十人总览实时更新 · 点右侧「网页」可看单人官方页")
 
         self._position_on_screen()
         self._shown_for_match = True
@@ -1731,23 +2667,10 @@ class InGameRatingOverlay(QWidget):
         if riot_id:
             self.panel.lookup_riot_id(riot_id, user_initiated=(not auto_popup))
         else:
-            # Avoid burning a same-day duplicate request on an already-cached player during auto-popup
-            if auto_popup and self.panel.active_riot_id and self.panel._get_cached_badge(
-                self.panel.active_provider, self.panel.active_riot_id
-            ):
-                next_uncached = self.panel.first_uncached_lobby_player()
-                if next_uncached:
-                    self.panel._active_riot_id = next_uncached
-                    self.panel.id_edit.setText(next_uncached)
+            if auto_popup:
+                self.panel.set_view_mode("board", user_initiated=False)
             self.panel.ensure_loaded()
-            if (
-                auto_popup
-                and not self._slow_scan_started_for_match
-                and self.panel.has_live_webengine
-                and len(self.panel._lobby_order) > 1
-            ):
-                self._slow_scan_started_for_match = True
-                self.panel.start_slow_scan(auto=True)
+            self.panel._refresh_board_view()
 
         if auto_popup:
             show_no_activate(self, click_through=False)
@@ -1757,14 +2680,13 @@ class InGameRatingOverlay(QWidget):
         apply_capture_exclusion(self, exclude=(not self._allow_screen_recording))
 
     def maybe_auto_hide_for_combat(self, game_time_s: float) -> bool:
-        """Auto-hide once combat begins (~50s) if this overlay was auto-opened and idle."""
+        """Auto-hide once combat begins (~95s) if idle; background 10-player lookup keeps finishing cleanly."""
         if not self.isVisible() or not self._auto_opened:
             return False
         if float(game_time_s or 0.0) < self.AUTO_HIDE_GAME_TIME_S:
             return False
         if (time.monotonic() - self._last_interaction_mono) < self.USER_INTERACTION_GRACE_S:
             return False
-        self.panel.stop_slow_scan()
         self.hide()
         self._auto_opened = False
         return True
@@ -1773,7 +2695,7 @@ class InGameRatingOverlay(QWidget):
         self._dismissed_for_match = True
         self._auto_opened = False
         self._hidden_by_game_unfocus = False
-        self.panel.stop_slow_scan()
+        # Do NOT pause background 10-player lookup when collapsing — let remaining players finish!
         self.hide()
         if self._on_closed_by_user is not None:
             try:
