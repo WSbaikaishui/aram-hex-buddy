@@ -158,19 +158,44 @@ def test_silent_personal_check_only_updates_actions(monkeypatch):
     ctl = object.__new__(app.HexHelperController)
     ctl._stop_event = threading.Event()
     ctl._update_check_manual_pending = False
+    ctl._update_prompt_open = False
+    ctl._deferred_update_info = None
+    ctl._dismissed_optional_version = ""
+    ctl._last_lcu_phase = "Lobby"
+    ctl.sm = SimpleNamespace(state=app.GameState.IDLE)
     ctl.lookup_window = win
     notices = []
+    prompted = []
     ctl._tray_upgrade = SimpleNamespace(setText=notices.append)
-    ctl._prompt_update_dialog = lambda *_: pytest.fail("silent check opened dialog")
+    ctl._prompt_update_dialog = lambda info: prompted.append(info.latest_version)
     try:
         win.resize(940, 610)
         win.show()
         win._switch_page(3, force=True)
         info = up.parse_personal_manifest(manifest(), "1.6.7")
+
+        # 1. Idle background check pops up update dialog once and updates action buttons
         ctl._on_update_check_result(info, silent=True)
         qt.processEvents()
+        assert prompted == ["1.10.0-personal"]
         assert "一键升级" in win.update_action.text() and "1.10.0" in win.update_action.text()
         assert notices and "一键升级" in notices[0]
+
+        # 2. If user dismissed that version, subsequent silent checks do not nag again
+        ctl._dismissed_optional_version = "1.10.0-personal"
+        ctl._on_update_check_result(info, silent=True)
+        assert prompted == ["1.10.0-personal"]
+
+        # 3. Mid-match silent check defers popup until match ends (never interrupts gameplay)
+        ctl._dismissed_optional_version = ""
+        ctl.sm.state = app.GameState.IN_GAME
+        ctl._on_update_check_result(info, silent=True)
+        assert prompted == ["1.10.0-personal"]
+        assert ctl._deferred_update_info is info
+        ctl.sm.state = app.GameState.IDLE
+        ctl._flush_deferred_update()
+        assert prompted == ["1.10.0-personal", "1.10.0-personal"]
+
         assert win.clean_chk.isVisible() and not win.cal_btn.isVisible()
         next(b for b in win.findChildren(QPushButton) if b.text().startswith("进阶设置")).click()
         qt.processEvents()

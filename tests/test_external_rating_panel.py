@@ -613,3 +613,79 @@ def test_rating_encounters_exclude_friends_and_premades_while_keeping_score_cach
     finally:
         ov.close()
         reset_rating_history_store_cache()
+
+
+def test_manual_1click_aramkit_syncs_back_to_board_and_enemies_only_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import time
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
+    reset_rating_history_store_cache()
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    queried: list[str] = []
+
+    def _fake_fetch(rid: str) -> dict:
+        queried.append(rid)
+        if rid == "敌1#20001":
+            return {"outcome": "no_data", "badge": "无数据", "status": "no_data"}
+        return {
+            "outcome": "ok",
+            "badge": "2480",
+            "score": 2480,
+            "band": "high",
+            "band_name": "高分",
+            "top_pct": 4.0,
+            "games": 80,
+            "region_name": "联盟四区",
+            "status": "ok",
+        }
+
+    fetcher = AramHexBatchFetcher(
+        pace_s=0.005,
+        fetch_fn=_fake_fetch,
+        config_fn=lambda: (True, "", "https://aramhex.com/api/rank"),
+    )
+    ov = InGameRatingOverlay(initial_provider="aramhex", batch_fetcher=fetcher)
+    try:
+        # Turn on enemies-only quota-saver mode BEFORE syncing lobby teams
+        ov.panel.set_auto_enemies_only(True)
+        ov.set_current_riot_id("我#10001")
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("亚索·友", "友#10002")],
+            enemies=[("拉克丝·敌1", "敌1#20001"), ("劫·敌2", "敌2#20002")],
+            match_key="gid:6601",
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if not fetcher.is_active and len(queried) == 2:
+                break
+            time.sleep(0.02)
+        app.processEvents()
+
+        # Enemies-only mode queried ONLY the 2 enemies (0 allies!)
+        assert queried == ["敌1#20001", "敌2#20002"]
+        assert "暂无数据" in ov.panel._board_rows["敌1#20001"]["score_lbl"].text()
+        assert "2480" in ov.panel._board_rows["敌2#20002"]["score_lbl"].text()
+
+        # User clicks 1-click "查分" button on 敌1 (AramHex had no_data) -> switches to ARAMKit visible page
+        ov.panel._board_rows["敌1#20001"]["web_btn"].click()
+        assert ov.panel.view_mode == "web"
+        assert ov.panel.active_provider == "aramkit"
+        assert ov.panel.active_riot_id == "敌1#20001"
+
+        # When ARAMKit's visible page renders score, it syncs straight back onto the 10-player board & cache!
+        ov.panel._on_dom_score_extracted("敌1#20001", "aramkit", {"score": "2540分", "band": ""})
+        assert "2540 分 · ARAMKit" in ov.panel._board_rows["敌1#20001"]["score_lbl"].text()
+        assert "敌方均分 2510" in ov.panel.team_summary_lbl.text()
+        assert "ARAMKit（免登录）" in ov.panel._provider_btns["aramkit"].text() or ov.panel._provider_btns["aramkit"].text() == "ARAMKit"
+        app.processEvents()
+    finally:
+        fetcher.shutdown()
+        ov.close()
+        reset_rating_history_store_cache()

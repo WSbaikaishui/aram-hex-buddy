@@ -1829,6 +1829,12 @@ class HexHelperController:
         self._startup_update_timer.timeout.connect(self._check_updates_on_startup)
         self._startup_update_timer.start()
 
+        self._periodic_update_timer = QTimer()
+        self._periodic_update_timer.setInterval(20 * 60 * 1000)
+        self._periodic_update_timer.timeout.connect(self._check_updates_on_startup)
+        if not self._commercial:
+            self._periodic_update_timer.start()
+
         if self._devlab_active and not self._commercial:
             self._devlab_badge_timer = QTimer()
             self._devlab_badge_timer.setInterval(2000)
@@ -4126,6 +4132,8 @@ class HexHelperController:
         pending = self._deferred_update_info
         if pending is None or not pending.update_available:
             return
+        if pending.personal and self._update_blocked(getattr(self, "_last_lcu_phase", "")):
+            return
         self._deferred_update_info = None
         self._prompt_update_dialog(pending)
 
@@ -4835,9 +4843,25 @@ class HexHelperController:
         if info.personal:
             self._pending_update_info = info if info.update_available else None
             if info.update_available:
-                self._personal_notice(f"发现新版本 v{info.latest_version} · 一键升级")
-                if not eff_silent:
+                in_match_or_cs = (
+                    (callable(getattr(self, "_is_in_active_match", None)) and self._is_in_active_match())
+                    or (
+                        callable(getattr(self, "_update_blocked", None))
+                        and self._update_blocked(getattr(self, "_last_lcu_phase", ""))
+                    )
+                )
+                if eff_silent and in_match_or_cs:
+                    self._deferred_update_info = info
+                    self._personal_notice(f"发现新版本 v{info.latest_version}（本局结束后弹窗升级）")
+                elif not eff_silent or (
+                    info.latest_version
+                    and info.latest_version != getattr(self, "_dismissed_optional_version", "")
+                ):
+                    self._deferred_update_info = None
+                    self._personal_notice(f"发现新版本 v{info.latest_version} · 一键升级")
                     self._prompt_update_dialog(info)
+                else:
+                    self._personal_notice(f"发现新版本 v{info.latest_version} · 一键升级")
             elif not eff_silent:
                 self._personal_notice("已是最新版 · 再次检查")
             return
@@ -4879,12 +4903,15 @@ class HexHelperController:
                 except OSError:
                     self._release_fallback("程序所在文件夹没有写入权限，请从发布页下载安装包。")
                     return
+            parent_w = self._modal_dialog_parent()
             dlg = UpdatePromptDialog(
                 info,
                 self.cfg.resolved_cloud_api_base(),
                 self.data_dir / "updates",
-                parent=self._modal_dialog_parent(),
+                parent=parent_w,
             )
+            if parent_w is None:
+                dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
             if not info.personal and not self._is_in_active_match() and hasattr(dlg, "schedule_auto_download"):
                 dlg.schedule_auto_download()
             if info.personal and self._update_blocked(self._last_lcu_phase):
@@ -9756,6 +9783,8 @@ class HexHelperController:
         prev_lcu_phase = str(getattr(self, "_last_lcu_phase", "") or "")
         if phase != prev_lcu_phase:
             self._last_lcu_phase = str(phase or "")
+            if phase in ("Lobby", "None", "EndOfGame") and self._deferred_update_info is not None:
+                QTimer.singleShot(1500, self._flush_deferred_update)
             if devlab_on and (prev_lcu_phase or phase):
                 self._emit_devlab(
                     "game",

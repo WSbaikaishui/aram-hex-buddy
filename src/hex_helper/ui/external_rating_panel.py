@@ -73,10 +73,10 @@ RATING_PROVIDERS: tuple[RatingProviderSpec, ...] = (
     ),
     RatingProviderSpec(
         key="aramkit",
-        label="ARAMKit（需人机验证）",
+        label="ARAMKit（免登录）",
         short_label="ARAMKit",
         base_url="https://aramkit.cn/zh-CN/rating",
-        hint="需在下方网页通过人机验证后查看隐藏分与近期战绩",
+        hint="免登录 · 点单人即在可见网页加载隐藏分与近期战绩（若触发验证请手动完成）",
         supports_direct_id=True,
     ),
     RatingProviderSpec(
@@ -119,8 +119,24 @@ _EXTRACT_SCORE_JS = """
   let band = bandEl ? (bandEl.innerText || '').trim() : '';
   let warn = warnEl ? (warnEl.innerText || '').trim() : '';
   if (!score && !warn && !isErr) {
+    // ARAMKit visible overview tile (read strictly from user-opened visible page)
+    const tiles = document.querySelectorAll('.rating-overview-tile');
+    for (const tile of tiles) {
+      const lbl = ((tile.querySelector('.rating-overview-label') || {}).innerText || '').trim();
+      const val = ((tile.querySelector('.rating-stat-value') || {}).innerText || '').trim();
+      if (/(?:隐藏分|推算|Rating|MMR)/i.test(lbl)) {
+        const nm = val.match(/\\d{3,4}/);
+        if (nm) {
+          score = nm[0] + '分';
+          if (/推算/.test(lbl)) band = '推算';
+          break;
+        }
+      }
+    }
+  }
+  if (!score && !warn && !isErr) {
     const body = (document.body && document.body.innerText) ? document.body.innerText : '';
-    const m = body.match(/(?:隐藏分|评分|Rating|MMR|分数)[^\\d]{0,10}(\\d{3,4})/i);
+    const m = body.match(/(?:当前隐藏分|推算隐藏分|隐藏分|评分|Rating|MMR|分数)[^\\d]{0,12}(\\d{3,4})/i);
     if (m) score = m[1] + '分';
   }
   return { score, band, warn, err: isErr ? msgTxt : '', pending: msgTxt.includes('查询中') };
@@ -1061,7 +1077,7 @@ class EmbeddedRatingPanel(QWidget):
 
     SLOW_SCAN_INTERVAL_MS = 11_500
     _DOM_POLL_DELAY_MS = 1_600
-    _DOM_POLL_MAX_TRIES = 4
+    _DOM_POLL_MAX_TRIES = 8
 
     def __init__(
         self,
@@ -1100,6 +1116,7 @@ class EmbeddedRatingPanel(QWidget):
         self._lobby_order: list[str] = []
         self._current_match_key: str = ""
         self._excluded_encounter_ids: frozenset[str] = frozenset()
+        self._auto_enemies_only: bool = False
         self._board_rows: dict[str, dict[str, Any]] = {}
 
         self._dom_poll_timer = QTimer(self)
@@ -1211,6 +1228,16 @@ class EmbeddedRatingPanel(QWidget):
         self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
         mode_row.addWidget(self.status_lbl)
 
+        self.enemies_only_btn = QPushButton("仅查敌方")
+        self.enemies_only_btn.setCheckable(True)
+        self.enemies_only_btn.setChecked(False)
+        self.enemies_only_btn.setFixedHeight(btn_h)
+        self.enemies_only_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.enemies_only_btn.setToolTip("开启后后台仅自动查敌方 5 人（更省 AramHex 每日 30 人免费额度，己方可随时点「查分」单查）")
+        self.enemies_only_btn.clicked.connect(self._on_toggle_enemies_only)
+        self.enemies_only_btn.hide()
+        mode_row.addWidget(self.enemies_only_btn)
+
         self.slow_scan_btn = QPushButton("自动查全员")
         self.slow_scan_btn.setFixedHeight(btn_h)
         self.slow_scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1309,7 +1336,7 @@ class EmbeddedRatingPanel(QWidget):
         bpl.addWidget(self.board_scroll, 1)
 
         self.board_footer_lbl = QLabel(
-            "数据源：AramHex 公开查分（后台每 11.5 秒查 1 位新人，当日同人自动读本地缓存不重查） · 点任意玩家右侧「网页」可用 ARAMKit / Hexdata 手动查"
+            "后台自动查：AramHex（11.5 秒/人，当日本地缓存不重查） · 点任意玩家「查分」即可在单人网页一键手查 ARAMKit / Hexdata 并自动同步回总览"
         )
         self.board_footer_lbl.setWordWrap(True)
         self.board_footer_lbl.setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 10px; padding: 0 2px;")
@@ -1673,13 +1700,34 @@ class EmbeddedRatingPanel(QWidget):
             tip_parts.append(enc_desc)
         return " · ".join(tip_parts) + "（点「网页」查看完整详情）"
 
+    def _best_today_entry(self, riot_id: str) -> tuple[str, dict[str, Any] | None]:
+        """Return (source_provider, entry) preferring a real numeric/ok score across today's caches."""
+        store = self._history_store()
+        order: list[str] = ["aramhex", "aramkit", "hexdata"]
+        if self._provider in order:
+            # Prefer AramHex first when both exist (consistent 10-player scale), but upgrade low/no_data via ARAMKit
+            pass
+        fallback: tuple[str, dict[str, Any]] | None = None
+        for prov in order:
+            entry = store.get_today_score(prov, riot_id)
+            if entry is None:
+                continue
+            if str(entry.get("status") or "ok") == "ok":
+                return prov, entry
+            if fallback is None:
+                fallback = (prov, entry)
+        if fallback is not None:
+            return fallback
+        return "", None
+
     def _apply_chip_badge(self, riot_id: str, badge_text: str) -> None:
         meta = self._chip_meta.get(riot_id)
         if meta is None:
             return
         btn, base_short, accent_border = meta
         store = self._history_store()
-        entry = store.get_today_score(self._provider, riot_id) or store.get_today_score("aramhex", riot_id)
+        _src, best_entry = self._best_today_entry(riot_id)
+        entry = store.get_today_score(self._provider, riot_id) or best_entry
         if not badge_text and entry:
             badge_text = str(entry.get("badge") or "")
         prior = store.get_prior_encounter(
@@ -1798,16 +1846,16 @@ class EmbeddedRatingPanel(QWidget):
                 mid_box.addWidget(meta_lbl)
                 rl.addLayout(mid_box)
 
-                # Right: On-demand Webpage button
-                web_btn = QPushButton("网页")
-                web_btn.setFixedSize(36, 22)
+                # Right: On-demand 1-click Webpage lookup button
+                web_btn = QPushButton("查分")
+                web_btn.setFixedSize(38, 22)
                 web_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                web_btn.setToolTip(f"在单人网页详情中查看 {cid}（支持切换 AramHex / ARAMKit / Hexdata）")
+                web_btn.setToolTip(f"点一下在可见网页查看 {cid}（支持 ARAMKit / AramHex / Hexdata，查完自动同步回总览）")
                 web_btn.setStyleSheet(
-                    "QPushButton { background-color: rgba(30, 41, 59, 210); "
-                    "border: 1px solid rgba(148, 163, 184, 60); border-radius: 5px; "
-                    "color: #CBD5E1; font-size: 10px; padding: 0; }"
-                    "QPushButton:hover { background-color: rgba(13, 148, 136, 110); border-color: #2DD4BF; color: #FFFFFF; }"
+                    "QPushButton { background-color: rgba(13, 148, 136, 48); "
+                    "border: 1px solid rgba(45, 212, 191, 115); border-radius: 5px; "
+                    "color: #CCFBF1; font-size: 10px; font-weight: bold; padding: 0; }"
+                    "QPushButton:hover { background-color: rgba(13, 148, 136, 135); border-color: #2DD4BF; color: #FFFFFF; }"
                 )
                 web_btn.clicked.connect(lambda _c=False, r=cid: self._open_player_web_detail(r))
                 rl.addWidget(web_btn)
@@ -1829,6 +1877,14 @@ class EmbeddedRatingPanel(QWidget):
 
     def _open_player_web_detail(self, riot_id: str) -> None:
         self._notify_user_interacted()
+        # If AramHex hit daily limit or had no_data for this player, default this manual lookup to ARAMKit
+        st = self._batch_fetcher.snapshot_state()
+        ah_entry = self._history_store().get_today_score("aramhex", riot_id)
+        if self._provider == "aramhex" and (
+            bool(st.get("rate_limited"))
+            or (ah_entry is not None and str(ah_entry.get("status") or "") == "no_data")
+        ):
+            self.set_provider("aramkit", load_now=False, emit_prefs=False)
         self.set_view_mode("web", user_initiated=False)
         self.lookup_riot_id(riot_id, user_initiated=True)
 
@@ -1862,7 +1918,7 @@ class EmbeddedRatingPanel(QWidget):
             else:
                 enemy_total += 1
 
-            entry = store.get_today_score("aramhex", cid) or store.get_today_score(self._provider, cid)
+            entry_src, entry = self._best_today_entry(cid)
             prior = store.get_prior_encounter(
                 cid,
                 current_match_key=self._current_match_key,
@@ -1934,6 +1990,8 @@ class EmbeddedRatingPanel(QWidget):
                     score_txt = f"{badge_s} 分" if badge_s.isdigit() else badge_s
                     if band_name:
                         score_txt = f"{score_txt} · {band_name}"
+                    elif entry_src == "aramkit":
+                        score_txt = f"{score_txt} · ARAMKit"
                     row["score_lbl"].setText(score_txt)
                     row["score_lbl"].setStyleSheet(
                         f"border: none; background: transparent; color: {fg}; font-size: 12px; font-weight: bold;"
@@ -1946,7 +2004,9 @@ class EmbeddedRatingPanel(QWidget):
                         meta_bits.append(f"{entry['games']}局")
                     if entry.get("region_name"):
                         meta_bits.append(str(entry["region_name"]))
-                    row["meta_lbl"].setText(" · ".join(meta_bits) if meta_bits else "今日已缓存")
+                    if not meta_bits:
+                        meta_bits.append("ARAMKit 已同步" if entry_src == "aramkit" else "今日已缓存")
+                    row["meta_lbl"].setText(" · ".join(meta_bits))
                 elif status == "low_sample":
                     row["score_lbl"].setText("样本较少")
                     row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 11px; font-weight: bold;")
@@ -2095,6 +2155,22 @@ class EmbeddedRatingPanel(QWidget):
     def _sync_slow_scan_button(self) -> None:
         has_lobby = len(self._lobby_order) > 0
         self.slow_scan_btn.setVisible(has_lobby)
+        self.enemies_only_btn.setVisible(has_lobby and bool(self._enemy_players))
+        if self._auto_enemies_only:
+            self.enemies_only_btn.setChecked(True)
+            self.enemies_only_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(225, 29, 72, 68); "
+                "border: 1px solid rgba(251, 113, 133, 175); border-radius: 6px; "
+                "padding: 2px 8px; color: #FFE4E6; font-size: 11px; font-weight: bold; }"
+            )
+        else:
+            self.enemies_only_btn.setChecked(False)
+            self.enemies_only_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(30, 41, 59, 210); "
+                "border: 1px solid rgba(148, 163, 184, 65); border-radius: 6px; "
+                "padding: 2px 8px; color: #CBD5E1; font-size: 11px; }"
+                "QPushButton:hover { border-color: #FB7185; color: #FFFFFF; }"
+            )
         if not has_lobby:
             return
         if self._batch_fetcher.is_active:
@@ -2106,7 +2182,7 @@ class EmbeddedRatingPanel(QWidget):
                 "QPushButton:hover { background-color: rgba(217, 119, 6, 110); color: #FFFFFF; }"
             )
         else:
-            self.slow_scan_btn.setText("自动查全员")
+            self.slow_scan_btn.setText("自动查敌方" if self._auto_enemies_only else "自动查全员")
             self.slow_scan_btn.setStyleSheet(
                 "QPushButton { background-color: rgba(13, 148, 136, 52); "
                 "border: 1px solid rgba(45, 212, 191, 140); border-radius: 6px; "
@@ -2114,14 +2190,44 @@ class EmbeddedRatingPanel(QWidget):
                 "QPushButton:hover { background-color: rgba(20, 184, 166, 98); color: #FFFFFF; }"
             )
 
+    def _batch_target_ids(self) -> list[str]:
+        if self._auto_enemies_only and self._enemy_players:
+            out: list[str] = []
+            for _lbl, rid in self._enemy_players:
+                cid, gn, tl = normalize_riot_id(rid)
+                if gn and tl and cid not in out:
+                    out.append(cid)
+            return out
+        return list(self._lobby_order)
+
+    def set_auto_enemies_only(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag == self._auto_enemies_only:
+            return
+        self._auto_enemies_only = flag
+        targets = self._batch_target_ids()
+        if targets:
+            self._batch_fetcher.set_targets(
+                targets,
+                match_key=self._current_match_key,
+                self_riot_id="" if self._auto_enemies_only else self._current_self_riot_id,
+                auto_start=self._batch_fetcher.is_active,
+            )
+        self._refresh_board_view()
+
+    def _on_toggle_enemies_only(self) -> None:
+        self._notify_user_interacted()
+        self.set_auto_enemies_only(self.enemies_only_btn.isChecked())
+
     def start_slow_scan(self, *, auto: bool = False) -> bool:
-        """Start or resume the gentle 1-by-1 background 10-player AramHex queue."""
-        if not self._lobby_order:
+        """Start or resume the gentle 1-by-1 background AramHex queue (all 10 or enemies-only)."""
+        targets = self._batch_target_ids()
+        if not targets:
             return False
         self._batch_fetcher.set_targets(
-            self._lobby_order,
+            targets,
             match_key=self._current_match_key,
-            self_riot_id=self._current_self_riot_id,
+            self_riot_id="" if self._auto_enemies_only else self._current_self_riot_id,
             auto_start=False,
         )
         ok = self._batch_fetcher.start(reset_rate_limit=(not auto))
@@ -2303,11 +2409,12 @@ class EmbeddedRatingPanel(QWidget):
         )
         self.quick_players_bar.setVisible((n1 + n2) > 0)
         self._rebuild_board_rows()
-        if self._lobby_order:
+        targets = self._batch_target_ids()
+        if targets:
             self._batch_fetcher.set_targets(
-                self._lobby_order,
+                targets,
                 match_key=self._current_match_key,
-                self_riot_id=self._current_self_riot_id,
+                self_riot_id="" if self._auto_enemies_only else self._current_self_riot_id,
                 auto_start=True,
             )
         self._refresh_board_view()
@@ -2462,8 +2569,8 @@ class EmbeddedRatingPanel(QWidget):
 class InGameRatingOverlay(QWidget):
     """Frameless topmost in-game 10-player hidden MMR scoreboard that finishes querying quietly in background."""
 
-    DEFAULT_W = 720
-    DEFAULT_H = 445
+    DEFAULT_W = 780
+    DEFAULT_H = 470
     AUTO_HIDE_GAME_TIME_S = 95.0
     USER_INTERACTION_GRACE_S = 20.0
 
