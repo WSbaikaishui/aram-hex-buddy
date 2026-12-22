@@ -565,8 +565,8 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
         public = {
             "version": args.version,
             "changelog": os.environ.get("HEX_RELEASE_NOTES") or (
-                "新增「发现新版本自动弹窗提醒」（启动 3 秒后 + 每 20 分钟后台静默检测，闲置时直接弹窗展示更新说明与一键升级按钮，对局/选人中自动延后至本局结束再弹，同版本点稍后不重复打扰）；同时十人隐藏分总览支持每行「查分」一键单查 ARAMKit（免登录）/ AramHex / Hexdata 并自动写回总览与当日缓存，新增「仅查敌方」省额度开关，局内窗加宽至 780×470。"
-                if args.version == "1.6.16-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
+                "隐藏分面板顶部新增固定按钮「查下一位 (剩N)」：无论停留在「十人总览」还是「单人网页」，鼠标放在同一位置每点一次就自动挑下一位今日还没出分/无缓存的玩家打开单人网页（1次点击严格只查1人，自动跳过今日已缓存玩家；AramHex 满额/忙/无数据时自动切 ARAMKit 免登录源，出分后自动写回十人总览与当日缓存，全员出分后显示「全员已查」）。"
+                if args.version == "1.6.17-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
             ),
             "artifacts": {
                 key: {"name": Path(str(meta["path"])).name, "size": meta["bytes"], "sha256": meta["sha256"]}

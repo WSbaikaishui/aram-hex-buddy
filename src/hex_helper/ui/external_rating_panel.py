@@ -1117,6 +1117,7 @@ class EmbeddedRatingPanel(QWidget):
         self._current_match_key: str = ""
         self._excluded_encounter_ids: frozenset[str] = frozenset()
         self._auto_enemies_only: bool = False
+        self._next_uncached_cursor: str = ""
         self._board_rows: dict[str, dict[str, Any]] = {}
 
         self._dom_poll_timer = QTimer(self)
@@ -1206,7 +1207,7 @@ class EmbeddedRatingPanel(QWidget):
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(5)
 
-        self.mode_board_btn = QPushButton("十人总览（自动查全员）")
+        self.mode_board_btn = QPushButton("十人总览")
         self.mode_board_btn.setCheckable(True)
         self.mode_board_btn.setChecked(True)
         self.mode_board_btn.setFixedHeight(btn_h)
@@ -1214,7 +1215,7 @@ class EmbeddedRatingPanel(QWidget):
         self.mode_board_btn.clicked.connect(lambda: self.set_view_mode("board", user_initiated=True))
         mode_row.addWidget(self.mode_board_btn)
 
-        self.mode_web_btn = QPushButton("单人网页详情")
+        self.mode_web_btn = QPushButton("单人网页")
         self.mode_web_btn.setCheckable(True)
         self.mode_web_btn.setChecked(False)
         self.mode_web_btn.setFixedHeight(btn_h)
@@ -1227,6 +1228,16 @@ class EmbeddedRatingPanel(QWidget):
         self.status_lbl = QLabel("进局自动查全员 10 人（当日同人不重查）")
         self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
         mode_row.addWidget(self.status_lbl)
+
+        self.next_uncached_btn = QPushButton("查下一位")
+        self.next_uncached_btn.setFixedHeight(btn_h)
+        self.next_uncached_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.next_uncached_btn.setToolTip(
+            "每点一次在可见网页打开下一位今日未出分玩家（1次点击查1人，出分后自动同步回十人总览与当日缓存）"
+        )
+        self.next_uncached_btn.clicked.connect(self.lookup_next_uncached_player)
+        self.next_uncached_btn.hide()
+        mode_row.addWidget(self.next_uncached_btn)
 
         self.enemies_only_btn = QPushButton("仅查敌方")
         self.enemies_only_btn.setCheckable(True)
@@ -1875,14 +1886,16 @@ class EmbeddedRatingPanel(QWidget):
         _populate(self._ally_rows_lay, self._ally_players, "ally")
         _populate(self._enemy_rows_lay, self._enemy_players, "enemy")
 
-    def _open_player_web_detail(self, riot_id: str) -> None:
+    def _open_player_web_detail(self, riot_id: str, *, prefer_aramkit_when_busy: bool = False) -> None:
         self._notify_user_interacted()
-        # If AramHex hit daily limit or had no_data for this player, default this manual lookup to ARAMKit
+        # If AramHex hit daily limit, has no_data/low_sample for this player, or is busy with background queue,
+        # route this manual single-player lookup to ARAMKit (free, no login, independent quota)
         st = self._batch_fetcher.snapshot_state()
         ah_entry = self._history_store().get_today_score("aramhex", riot_id)
         if self._provider == "aramhex" and (
             bool(st.get("rate_limited"))
-            or (ah_entry is not None and str(ah_entry.get("status") or "") == "no_data")
+            or (prefer_aramkit_when_busy and bool(st.get("active")))
+            or (ah_entry is not None and str(ah_entry.get("status") or "") in ("no_data", "low_sample"))
         ):
             self.set_provider("aramkit", load_now=False, emit_prefs=False)
         self.set_view_mode("web", user_initiated=False)
@@ -2015,7 +2028,7 @@ class EmbeddedRatingPanel(QWidget):
                 else:
                     row["score_lbl"].setText("暂无数据")
                     row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #64748B; font-size: 11px;")
-                    row["meta_lbl"].setText("近30天无记录")
+                    row["meta_lbl"].setText("点「查分」试 ARAMKit")
             elif is_querying:
                 row["score_lbl"].setText("查询中…")
                 row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px; font-weight: bold;")
@@ -2023,11 +2036,11 @@ class EmbeddedRatingPanel(QWidget):
             elif cid in transient_errs:
                 row["score_lbl"].setText("网络异常")
                 row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #FDA4AF; font-size: 10px;")
-                row["meta_lbl"].setText("点右侧网页可手查")
+                row["meta_lbl"].setText("点「查分」可手查")
             elif rate_limited:
                 row["score_lbl"].setText("今日额度满")
                 row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 10px;")
-                row["meta_lbl"].setText("点网页切 ARAMKit")
+                row["meta_lbl"].setText("点「查下一位」切 ARAMKit")
             elif cid in queued_set:
                 row["score_lbl"].setText("排队中")
                 row["score_lbl"].setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 10px;")
@@ -2078,22 +2091,22 @@ class EmbeddedRatingPanel(QWidget):
         # Top status pill (when on board view) & toggle button
         if self._view_mode == "board":
             if rate_limited:
-                self.status_lbl.setText(f"{rate_limit_msg or 'AramHex 触发限流/上限'} · 点右侧网页可切其他源")
+                self.status_lbl.setText(f"{rate_limit_msg or 'AramHex 今日额度满'} · 点「查下一位」手查")
                 self.status_lbl.setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 11px;")
             elif total_players == 0:
                 self.status_lbl.setText("进局自动查全员 10 人（当日同人不重查）")
                 self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
             elif st["active"]:
-                self.status_lbl.setText(f"后台查全员 {done_count}/{total_players}（每 11.5 秒查 1 位防限流）")
+                self.status_lbl.setText(f"后台查分 {done_count}/{total_players}（11.5秒/位）")
                 self.status_lbl.setStyleSheet("border: none; background: transparent; color: #7DD3FC; font-size: 11px;")
             elif done_count >= total_players:
-                self.status_lbl.setText(f"✅ 本局 {total_players}/{total_players} 今日均已查完")
+                self.status_lbl.setText(f"✅ 本局 {total_players}/{total_players} 今日已查完")
                 self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
             elif st["paused"]:
-                self.status_lbl.setText(f"已暂停自动查分 ({done_count}/{total_players})")
+                self.status_lbl.setText(f"已暂停 ({done_count}/{total_players})")
                 self.status_lbl.setStyleSheet("border: none; background: transparent; color: #FDE68A; font-size: 11px;")
             else:
-                self.status_lbl.setText(f"已查 {done_count}/{total_players} · 点「自动查全员」继续")
+                self.status_lbl.setText(f"已查 {done_count}/{total_players}")
                 self.status_lbl.setStyleSheet("border: none; background: transparent; color: #94A3B8; font-size: 11px;")
 
         self._sync_slow_scan_button()
@@ -2156,6 +2169,7 @@ class EmbeddedRatingPanel(QWidget):
         has_lobby = len(self._lobby_order) > 0
         self.slow_scan_btn.setVisible(has_lobby)
         self.enemies_only_btn.setVisible(has_lobby and bool(self._enemy_players))
+        self._sync_next_uncached_button()
         if self._auto_enemies_only:
             self.enemies_only_btn.setChecked(True)
             self.enemies_only_btn.setStyleSheet(
@@ -2252,16 +2266,81 @@ class EmbeddedRatingPanel(QWidget):
         else:
             self.start_slow_scan(auto=False)
 
+    def uncached_manual_candidates(self) -> list[str]:
+        """Return lobby players who do not yet have a valid ('ok') cached score today.
+
+        Prioritizes enemies first when ``仅查敌方`` is active (followed by any uncached allies),
+        otherwise preserves lobby order with the local player first if uncached.
+        """
+        ordered: list[str] = []
+        if self._auto_enemies_only and self._enemy_players:
+            for _lbl, rid in self._enemy_players:
+                cid, gn, tl = normalize_riot_id(rid)
+                if gn and tl and cid not in ordered:
+                    ordered.append(cid)
+            for rid in self._lobby_order:
+                if rid not in ordered:
+                    ordered.append(rid)
+        else:
+            ordered = list(self._lobby_order)
+            if self._current_self_riot_id and self._current_self_riot_id in ordered:
+                ordered.remove(self._current_self_riot_id)
+                ordered.insert(0, self._current_self_riot_id)
+
+        out: list[str] = []
+        for rid in ordered:
+            _src, entry = self._best_today_entry(rid)
+            if entry is None or str(entry.get("status") or "ok") != "ok":
+                out.append(rid)
+        return out
+
+    def _sync_next_uncached_button(self) -> None:
+        has_lobby = len(self._lobby_order) > 0
+        self.next_uncached_btn.setVisible(has_lobby)
+        if not has_lobby:
+            return
+        rem = len(self.uncached_manual_candidates())
+        if rem > 0:
+            self.next_uncached_btn.setEnabled(True)
+            self.next_uncached_btn.setText(f"查下一位 (剩{rem})")
+            self.next_uncached_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(2, 132, 199, 78); "
+                "border: 1px solid rgba(56, 189, 248, 175); border-radius: 6px; "
+                "padding: 2px 9px; color: #E0F2FE; font-size: 11px; font-weight: bold; }"
+                "QPushButton:hover { background-color: rgba(14, 165, 233, 130); border-color: #7DD3FC; color: #FFFFFF; }"
+            )
+        else:
+            self.next_uncached_btn.setEnabled(False)
+            self.next_uncached_btn.setText("全员已查")
+            self.next_uncached_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(16, 185, 129, 32); "
+                "border: 1px solid rgba(52, 211, 153, 95); border-radius: 6px; "
+                "padding: 2px 9px; color: #6EE7B7; font-size: 11px; font-weight: bold; }"
+            )
+
+    def lookup_next_uncached_player(self) -> str:
+        """Open strictly ONE next uncached lobby player in the visible single-player webpage per user click."""
+        self._notify_user_interacted()
+        cands = self.uncached_manual_candidates()
+        if not cands:
+            self._sync_next_uncached_button()
+            self.status_lbl.setText("✅ 本局全员今日均已出分")
+            self.status_lbl.setStyleSheet("border: none; background: transparent; color: #5EEAD4; font-size: 11px;")
+            return ""
+        if self._next_uncached_cursor in cands and len(cands) > 1:
+            idx = (cands.index(self._next_uncached_cursor) + 1) % len(cands)
+            target = cands[idx]
+        else:
+            target = cands[0]
+        self._next_uncached_cursor = target
+        self._open_player_web_detail(target, prefer_aramkit_when_busy=True)
+        self._sync_next_uncached_button()
+        return target
+
     def first_uncached_lobby_player(self) -> str:
         """Return the first lobby player without today's cached score (prioritizing self)."""
-        ordered = list(self._lobby_order)
-        if self._current_self_riot_id and self._current_self_riot_id in ordered:
-            ordered.remove(self._current_self_riot_id)
-            ordered.insert(0, self._current_self_riot_id)
-        for rid in ordered:
-            if not self._get_cached_badge("aramhex", rid) and not self._get_cached_badge(self._provider, rid):
-                return rid
-        return ""
+        cands = self.uncached_manual_candidates()
+        return cands[0] if cands else ""
 
     def set_excluded_encounter_ids(self, riot_ids: Iterable[str]) -> None:
         """Exclude local LCU friends & premade lobby members from '遇到过' badges (score lookup stays unaffected)."""
@@ -2381,7 +2460,10 @@ class EmbeddedRatingPanel(QWidget):
         """Populate 10-player board + detail chips and auto-start gentle background 1-by-1 AramHex lookup."""
         if not allies and not enemies and self._lobby_order:
             return
-        self._current_match_key = str(match_key or "").strip()
+        new_match_key = str(match_key or "").strip()
+        if new_match_key != self._current_match_key:
+            self._next_uncached_cursor = ""
+        self._current_match_key = new_match_key
         self._ally_players = list(allies or ())
         self._enemy_players = list(enemies or ())
         if self._current_match_key:
@@ -2449,6 +2531,7 @@ class EmbeddedRatingPanel(QWidget):
 
     def reset_manual_query_flag(self) -> None:
         self._user_manually_queried = False
+        self._next_uncached_cursor = ""
 
     def ensure_loaded(self) -> None:
         """Prepare URL state; lazily instantiates QWebEngineView only when the user is on the web detail view."""

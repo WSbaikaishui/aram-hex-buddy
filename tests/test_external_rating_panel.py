@@ -689,3 +689,95 @@ def test_manual_1click_aramkit_syncs_back_to_board_and_enemies_only_mode(
         fetcher.shutdown()
         ov.close()
         reset_rating_history_store_cache()
+
+
+def test_next_uncached_player_button_opens_strictly_one_uncached_player_per_click(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("HEX_HELPER_DATA_DIR", str(tmp_path))
+    reset_rating_history_store_cache()
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    # Idle/paused fetcher (never auto-queries during this unit test)
+    fetcher = AramHexBatchFetcher(
+        pace_s=60.0,
+        fetch_fn=lambda _rid: {"outcome": "rate_limited", "message": "AramHex 今日额度已满"},
+        config_fn=lambda: (False, "AramHex 今日额度已满", "https://aramhex.com/api/rank"),
+    )
+    ov = InGameRatingOverlay(initial_provider="aramhex", batch_fetcher=fetcher)
+    try:
+        # Hidden before lobby teams are populated
+        assert ov.panel.next_uncached_btn.isHidden() is True
+
+        ov.set_current_riot_id("我#10001")
+        # Pre-cache 友1 with today's valid score and 敌1 with AramHex no_data
+        store = ov.panel._history_store()
+        store.set_today_score("aramhex", "友1#10002", "2400", score=2400, band="high", status="ok")
+        store.set_today_score("aramhex", "敌1#20001", "无数据", status="no_data")
+
+        ov.sync_lobby_teams(
+            allies=[("提莫·我", "我#10001"), ("亚索·友1", "友1#10002")],
+            enemies=[("拉克丝·敌1", "敌1#20001"), ("劫·敌2", "敌2#20002")],
+            match_key="gid:7709",
+        )
+        # Wait briefly for config_fn(False) to mark fetcher rate_limited
+        import time
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if fetcher.snapshot_state().get("rate_limited"):
+                break
+            time.sleep(0.02)
+        app.processEvents()
+
+        # 3 players still need a real score: 我#10001 (uncached), 敌1#20001 (no_data), 敌2#20002 (uncached)
+        # 友1#10002 is skipped because it already has today's valid score!
+        assert ov.panel.next_uncached_btn.isHidden() is False
+        assert ov.panel.next_uncached_btn.isEnabled() is True
+        assert ov.panel.next_uncached_btn.text() == "查下一位 (剩3)"
+        assert ov.panel.uncached_manual_candidates() == ["我#10001", "敌1#20001", "敌2#20002"]
+
+        # Turning on 仅查敌方 prioritizes enemies first while keeping uncached allies afterwards
+        ov.panel.set_auto_enemies_only(True)
+        assert ov.panel.uncached_manual_candidates() == ["敌1#20001", "敌2#20002", "我#10001"]
+
+        # Click 1: opens strictly 1st candidate (敌1#20001) on ARAMKit because AramHex is rate-limited/no_data
+        ov.panel.next_uncached_btn.click()
+        assert ov.panel.view_mode == "web"
+        assert ov.panel.active_provider == "aramkit"
+        assert ov.panel.active_riot_id == "敌1#20001"
+
+        # Click 2 BEFORE 敌1 renders a score: advances round-robin to 敌2 (never stuck on 敌1!)
+        ov.panel.next_uncached_btn.click()
+        assert ov.panel.active_riot_id == "敌2#20002"
+        assert ov.panel.next_uncached_btn.text() == "查下一位 (剩3)"
+
+        # 敌2 renders score on ARAMKit -> board & cache update, counter drops to 剩2
+        ov.panel._on_dom_score_extracted("敌2#20002", "aramkit", {"score": "2560分", "band": ""})
+        assert ov.panel.next_uncached_btn.text() == "查下一位 (剩2)"
+        assert ov.panel.uncached_manual_candidates() == ["敌1#20001", "我#10001"]
+
+        # Click 3 -> opens 敌1, renders score -> counter drops to 剩1
+        ov.panel.next_uncached_btn.click()
+        assert ov.panel.active_riot_id == "敌1#20001"
+        ov.panel._on_dom_score_extracted("敌1#20001", "aramkit", {"score": "2310分", "band": ""})
+        assert ov.panel.next_uncached_btn.text() == "查下一位 (剩1)"
+
+        # Click 4 -> opens 我#10001, renders score -> all cached, button disables and shows 全员已查!
+        ov.panel.next_uncached_btn.click()
+        assert ov.panel.active_riot_id == "我#10001"
+        ov.panel._on_dom_score_extracted("我#10001", "aramkit", {"score": "2620分", "band": ""})
+        assert ov.panel.next_uncached_btn.isEnabled() is False
+        assert ov.panel.next_uncached_btn.text() == "全员已查"
+
+        # Clicking when all cached does nothing and returns ""
+        assert ov.panel.lookup_next_uncached_player() == ""
+        app.processEvents()
+    finally:
+        fetcher.shutdown()
+        ov.close()
+        reset_rating_history_store_cache()
