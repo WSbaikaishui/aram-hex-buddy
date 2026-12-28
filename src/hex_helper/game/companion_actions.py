@@ -18,18 +18,41 @@ log = logging.getLogger(__name__)
 READY = "/lol-matchmaking/v1/ready-check"
 BENCH_SWAP_PREFIX = "/lol-champ-select/v1/session/bench/swap/"
 FILENAME = "HexHelper-Mayhem.json"
+PRESET_FILENAMES = (
+    FILENAME,
+    "HexHelper-Mayhem-Safe.json",
+    "HexHelper-Mayhem-Alternative.json",
+)
 BENCH_DROP_COOLDOWN_S = 3.05
 BENCH_MAX_SWAP_ATTEMPTS = 14
 BENCH_RETRY_BACKOFF_S = 0.90
 BENCH_ARMED_TIMEOUT_S = 20.0
 
 
-def build_item_set(store, hid: str, alias: str, band: str) -> dict | None:
-    """Reuse local core builds and follow-up recommendations for this champion."""
-    builds = store.get_core_builds(hid, band_mode=band)
-    recs = store.get_hero_item_recs(hid, band_mode=band)
-    if not builds and not recs:
-        return None
+def _smoothed_rate(games: int, wins: int) -> float:
+    return (max(0, int(wins)) + 50) / (max(0, int(games)) + 100)
+
+
+def _ranked_builds(builds) -> list:
+    """Return distinct core builds in a stable, sample-aware order."""
+    ordered = sorted(
+        builds or (),
+        key=lambda b: (_smoothed_rate(b.games, b.wins), int(b.games), float(b.pick_rate)),
+        reverse=True,
+    )
+    result = []
+    seen = set()
+    for build in ordered:
+        items = tuple(str(item) for item in (build.items or ()) if item)
+        if not items or items in seen:
+            continue
+        seen.add(items)
+        result.append(build)
+    return result
+
+
+def _build_item_set_for_build(store, hid: str, alias: str, build, recs, *, title: str) -> dict | None:
+    """Create one League recommended-item preset from one local core build."""
     seen = set()
     blocks = []
 
@@ -48,13 +71,13 @@ def build_item_set(store, hid: str, alias: str, band: str) -> dict | None:
         if items:
             blocks.append({"type": title, "items": items})
 
-    if builds:
-        best = max(builds, key=lambda b: (b.wins + 50) / (b.games + 100))
-        if best.items:
-            components = store.get_item_info(best.items[0]).components
+    if build and build.items:
+        first = next((str(item) for item in build.items if str(item)), "")
+        if first:
+            components = store.get_item_info(first).components
             add("首件散件", (i for i in components if 0 < store.get_item_info(i).gold <= 1400), 4)
-        add("核心出装", best.items, 3)
-    ranked = sorted(recs.values(), key=lambda r: (r.wins + 50) / (r.games + 100), reverse=True)
+        add("核心出装", build.items, 6)
+    ranked = sorted((recs or {}).values(), key=lambda r: _smoothed_rate(r.games, r.wins), reverse=True)
     boots, later = [], []
     for rec in ranked:
         meta = store.get_item_info(rec.item_id)
@@ -77,8 +100,34 @@ def build_item_set(store, hid: str, alias: str, band: str) -> dict | None:
     add("后续备选", later, 6)
     if not blocks:
         return None
-    return {"title": "HexHelper · 海克斯大乱斗", "type": "custom", "map": "any",
+    return {"title": title, "type": "custom", "map": "any",
             "mode": "any", "champion": alias, "priority": False, "blocks": blocks}
+
+
+def build_item_sets(store, hid: str, alias: str, band: str) -> list[dict]:
+    """Build up to three named presets, matching the in-game multi-plan flow."""
+    builds = _ranked_builds(store.get_core_builds(hid, band_mode=band))
+    recs = store.get_hero_item_recs(hid, band_mode=band) or {}
+    if not builds and not recs:
+        return []
+    plans = []
+    names = ("推荐出装", "稳健备选", "另一套高胜率")
+    for index, build in enumerate(builds[:3]):
+        rate = _smoothed_rate(build.games, build.wins) * 100
+        title = f"HexHelper · {names[index]} · {rate:.1f}% / {int(build.games)}场"
+        data = _build_item_set_for_build(store, hid, alias, build, recs, title=title)
+        if data:
+            plans.append(data)
+    if not plans:
+        data = _build_item_set_for_build(store, hid, alias, None, recs, title="HexHelper · 推荐出装")
+        if data:
+            plans.append(data)
+    return plans
+
+
+def build_item_set(store, hid: str, alias: str, band: str) -> dict | None:
+    """Backward-compatible first preset helper."""
+    return next(iter(build_item_sets(store, hid, alias, band)), None)
 
 
 def write_item_set(root: Path, alias: str, data: dict) -> Path:
@@ -91,13 +140,45 @@ def write_item_set(root: Path, alias: str, data: dict) -> Path:
         raise ValueError("装备方案路径重定向，已跳过")
     if target.exists():
         existing = json.loads(target.read_text(encoding="utf-8"))
-        if existing.get("title") != data["title"] or existing.get("champion") != alias:
+        owned_title = str(existing.get("title", ""))
+        if (not owned_title.startswith("HexHelper · 海克斯大乱斗")
+                and not owned_title.startswith("HexHelper · ")) or existing.get("champion") != alias:
             raise ValueError("同名装备方案已存在，已保留")
         if existing == data:
             return target
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(target, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
     return target
+
+
+def write_item_sets(root: Path, alias: str, data_sets: list[dict]) -> list[Path]:
+    """Write the generated presets while leaving unrelated user files untouched."""
+    written = []
+    for filename, data in zip(PRESET_FILENAMES, data_sets[:len(PRESET_FILENAMES)]):
+        if not data:
+            continue
+        # Keep the first filename stable for clients that already reference it.
+        if filename == FILENAME:
+            written.append(write_item_set(root, alias, data))
+            continue
+        info = validate_lol_install_dir(root)
+        if info is None or not re.fullmatch(r"[A-Za-z0-9]{1,40}", alias):
+            raise ValueError("未能确认 LOL 安装目录或英雄代号")
+        target = info.install_dir.resolve() / "Config" / "Champions" / alias / "Recommended" / filename
+        if target.resolve() != target:
+            raise ValueError("装备方案路径重定向，已跳过")
+        if target.exists():
+            existing = json.loads(target.read_text(encoding="utf-8"))
+            if (not str(existing.get("title", "")).startswith("HexHelper · ")
+                    or existing.get("champion") != alias):
+                continue
+            if existing == data:
+                written.append(target)
+                continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(target, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+        written.append(target)
+    return written
 
 
 class CompanionActions:
@@ -370,8 +451,8 @@ class CompanionActions:
         alias = store.static.get_champion_alias(hid)
         if not alias:
             return
-        data = build_item_set(store, hid, alias, cfg.data_band_mode)
-        if not data:
+        data_sets = build_item_sets(store, hid, alias, cfg.data_band_mode)
+        if not data_sets:
             return
         self.last_set = key
         try:
@@ -379,8 +460,9 @@ class CompanionActions:
                 return
             if not cfg.lol_install_dir:
                 raise ValueError("请先设置 LOL 安装目录")
-            write_item_set(Path(cfg.lol_install_dir), alias, data)
-            notify(f"已生成 {alias} 商店方案 · 在装备组中选择 HexHelper")
+            written = write_item_sets(Path(cfg.lol_install_dir), alias, data_sets)
+            if written:
+                notify(f"已生成 {alias} 的 {len(written)} 套装备预设 · 在装备组中选择 HexHelper")
         except (OSError, ValueError, AttributeError) as exc:
             log.warning("Item set skipped: %s", exc)
             notify("生成商店方案失败，请检查安装目录和写入权限")

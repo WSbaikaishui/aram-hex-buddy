@@ -10,7 +10,9 @@ from PIL import Image, ImageDraw, ImageFont
 import pytest
 
 from hex_helper.config import AppConfig, save_config, load_config
-from hex_helper.game.companion_actions import CompanionActions, READY, build_item_set, write_item_set
+from hex_helper.game.companion_actions import (
+    CompanionActions, READY, build_item_set, build_item_sets, write_item_set, write_item_sets,
+)
 from hex_helper.game.models import ChampSelectState
 from hex_helper.data import aram_balance as balance
 from hex_helper.data.static_assets import StaticAssetsManager
@@ -96,6 +98,34 @@ def test_shop_sets_only_for_mayhem_keep_foreign_files(tmp_path):
     assert target.read_text() == "{}"
     assert not build_item_set(Mock(**{"get_core_builds.return_value": [],
                                      "get_hero_item_recs.return_value": {}}), "69", "Cassiopeia", "all")
+
+
+def test_shop_sets_generate_named_alternatives_with_sample_rates(tmp_path):
+    (tmp_path / "LeagueClient.exe").touch()
+    store = Mock(is_loaded=True)
+    store.get_core_builds.return_value = [
+        CoreBuild(("3031", "3046", "3085"), True, 1000, 580, .58, .30),
+        CoreBuild(("3031", "6672", "3036"), True, 800, 440, .55, .20),
+        CoreBuild(("3031", "3072", "3036"), True, 500, 255, .51, .10),
+    ]
+    store.get_hero_item_recs.return_value = {
+        "3006": ItemRecStat("3006", 400, 220, .55),
+        "3031": ItemRecStat("3031", 600, 330, .55),
+        "6672": ItemRecStat("6672", 350, 190, .54),
+    }
+    store.get_item_info.side_effect = lambda k: ItemStaticInfo(
+        str(k), str(k), gold=1000 if str(k) in {"1038", "1042"} else 2500, aram_available=True,
+        components=("1038", "1042") if str(k) == "3031" else (),
+    )
+    sets = build_item_sets(store, "157", "Yasuo", "high")
+    assert len(sets) == 3
+    assert sets[0]["title"].startswith("HexHelper · 推荐出装 · 57.3% / 1000场")
+    assert [item["id"] for item in sets[1]["blocks"][0]["items"]] == ["1038", "1042"]
+    written = write_item_sets(tmp_path, "Yasuo", sets)
+    assert [path.name for path in written] == [
+        "HexHelper-Mayhem.json", "HexHelper-Mayhem-Safe.json", "HexHelper-Mayhem-Alternative.json"
+    ]
+    assert all(path.exists() for path in written)
 
 
 def test_balance_snapshot_validation_and_offline(tmp_path, monkeypatch):

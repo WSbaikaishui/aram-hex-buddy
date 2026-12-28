@@ -565,8 +565,8 @@ def run_build(args: argparse.Namespace) -> dict[str, object]:
         public = {
             "version": args.version,
             "changelog": os.environ.get("HEX_RELEASE_NOTES") or (
-                "隐藏分面板顶部新增固定按钮「查下一位 (剩N)」：无论停留在「十人总览」还是「单人网页」，鼠标放在同一位置每点一次就自动挑下一位今日还没出分/无缓存的玩家打开单人网页（1次点击严格只查1人，自动跳过今日已缓存玩家；AramHex 满额/忙/无数据时自动切 ARAMKit 免登录源，出分后自动写回十人总览与当日缓存，全员出分后显示「全员已查」）。"
-                if args.version == "1.6.17-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
+                "新增多套英雄装备预设和更清晰的选卡主次：选人阶段按本地分段数据生成推荐、稳健备选和另一套高胜率方案，装备标题标注样本胜率；选卡普通首选使用海克斯金色强调，AI 首选保留青色强调，其他卡片降低装饰对比度。"
+                if args.version == "1.6.18-personal" else f"亲友版 v{args.version}，完整更新说明见发布页。"
             ),
             "artifacts": {
                 key: {"name": Path(str(meta["path"])).name, "size": meta["bytes"], "sha256": meta["sha256"]}

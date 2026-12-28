@@ -75,13 +75,13 @@ class _SingleBadgeCard(QFrame):
         elif item.is_best and not item.ai_downgraded_local_best:
             self.setStyleSheet(
                 "QFrame#PanelRoot { background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                "stop:0 rgba(8, 46, 40, 244), stop:1 rgba(10, 18, 32, 246)); "
-                "border: 2px solid #10B981; border-top: 3px solid #34D399; border-radius: 10px; }"
+                "stop:0 rgba(48, 34, 12, 244), stop:1 rgba(10, 18, 32, 246)); "
+                "border: 2px solid #C89B3C; border-top: 3px solid #F0E6D2; border-radius: 10px; }"
             )
         else:
             self.setStyleSheet(
-                "QFrame#PanelRoot { background-color: rgba(13, 19, 32, 224); "
-                "border: 1px solid rgba(148, 163, 184, 58); border-radius: 10px; }"
+                "QFrame#PanelRoot { background-color: rgba(13, 19, 32, 188); "
+                "border: 1px solid rgba(148, 163, 184, 42); border-radius: 8px; }"
             )
 
         card_w = max(168, min(258, int(card_width)))
