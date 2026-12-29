@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from hex_helper.scoring.destiny import DestinyItemRec
 from hex_helper.scoring.tier import AugmentScore, UnifiedAugmentDecision
 from hex_helper.ui.hextech_widgets import HextechShimmerBar
+from hex_helper.ui.playstyle import comparison_tip
 from hex_helper.ui.theme import BASE_OVERLAY_QSS, tier_badge_qss
 from hex_helper.ui.win32_window import apply_capture_exclusion, physical_rect_to_logical, show_no_activate
 
@@ -100,6 +101,10 @@ class _SingleBadgeCard(QFrame):
         if pct is not None and item.score.games >= 30:
             z_txt = f" · z={item.score.z_score:+.2f}" if item.score.z_score is not None else ""
             stat_tooltip = f"同阶百分位 P{pct:.0f}{z_txt}"
+        if u is not None and u.local_comparison:
+            stat_tooltip = (stat_tooltip + "\n" + comparison_tip(u.local_comparison)).strip()
+            if u.local_shift:
+                stat_tooltip += f"\n本机同套评分修正 {u.local_shift:+.1f} 分"
 
         # Anchor 1 (Top row): Tier + HexScore on left, Shift Pill (or compact delta) on right
         top = QHBoxLayout()
@@ -132,6 +137,8 @@ class _SingleBadgeCard(QFrame):
             t_lbl.setStyleSheet(t_qss)
         elif self._is_best and u is not None and u.overridden_by_combo:
             tier_text = "◈反超首选" if ultra_compact else ("◈ 反超首选" if narrow_top else "◈ 联动反超首选")
+            if u.shift_label.startswith(("适配", "同套")):
+                tier_text = "◈流派首选" if ultra_compact else "◈ 流派首选"
             t_pad = "1px 3px" if ultra_compact else ("1px 4px" if compact else ("1px 5px" if narrow_top else "2px 6px"))
             t_fs = "9px" if compact else "11px"
             t_lbl = QLabel(tier_text)
@@ -261,10 +268,15 @@ class _SingleBadgeCard(QFrame):
             self.setToolTip(stat_tooltip)
         mid.addWidget(wr_lbl)
         mid.addStretch(1)
+        if u is not None and u.local_shift and not u.shift_label.startswith("同套") and not compact:
+            local = QLabel(f"同套 {u.local_shift:+.1f}")
+            local.setToolTip(stat_tooltip)
+            local.setStyleSheet("color:#ABC9D9; font-size:10px; border:none;")
+            mid.addWidget(local)
         mid.addWidget(g_lbl)
         lay.addLayout(mid)
 
-        # Single prioritized footer line: destiny_hint/warning > destiny_items > is_transmute > shift_reason > archetype_hint > uncertain
+        # Prefer a short reason. A binding warning needs its equipment and measured delta for context.
         raw_d_hint = getattr(item, "destiny_hint", "")
         if hasattr(raw_d_hint, "hint_line"):
             d_hint_txt = str(getattr(raw_d_hint, "hint_line", "") or "").strip()
@@ -283,12 +295,26 @@ class _SingleBadgeCard(QFrame):
                 reason = "搭配 " + item.destiny_items[0].name
             reason = reason or ("按 F10 重扫" if item.uncertain else
                                 ("样本较少，谨慎选择" if item.score.games < 30 else f"胜率差 {delta_pct:+.1f}%"))
+            available = card_w - h_pad * 2 - 6
+            if d_hint_txt and d_warn_txt and not conflict:
+                binding = QLabel()
+                binding.setTextFormat(Qt.TextFormat.PlainText)
+                binding.setStyleSheet("background: transparent; border: none; color: #B9CCE0; font-size: 11px;")
+                binding.ensurePolished()
+                metrics = binding.fontMetrics()
+                detail = d_hint_txt
+                if metrics.horizontalAdvance(detail) > available:
+                    detail = detail.removeprefix("◈ 绑定首选：")
+                binding.setText(metrics.elidedText(detail, Qt.TextElideMode.ElideMiddle, available))
+                binding.setToolTip(d_hint_txt)
+                lay.addWidget(binding)
             line = QLabel()
             line.setTextFormat(Qt.TextFormat.PlainText)
-            line.setText(line.fontMetrics().elidedText(str(reason), Qt.TextElideMode.ElideRight, card_w - h_pad*2 - 6))
             line.setToolTip(str(reason))
             color = "#FCA5A5" if conflict or d_warn_txt else ("#A7F3D0" if self._is_best else "#94A3B8")
             line.setStyleSheet(f"background: transparent; border: none; color: {color}; font-size: 11px;")
+            line.ensurePolished()
+            line.setText(line.fontMetrics().elidedText(str(reason), Qt.TextElideMode.ElideRight, available))
             lay.addWidget(line)
         elif d_hint_txt or d_warn_txt:
             d_fs = "10px" if compact else "11px"
@@ -509,6 +535,8 @@ class AugmentBadgesOverlay(QWidget):
                         it.unified.shift_label,
                         it.unified.shift_reason,
                         it.unified.overridden_by_combo,
+                        it.unified.local_shift,
+                        it.unified.local_comparison,
                     )
                     if it.unified is not None
                     else None,

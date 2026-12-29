@@ -24,6 +24,9 @@ from PySide6.QtWidgets import (
 from hex_helper.config import format_display_patch
 from hex_helper.data.aram_balance import balance_detail, get_aram_balance, get_hero_ceiling_tag
 from hex_helper.data.store import DataStore
+from hex_helper.scoring.augment_combo import recommend_playstyle_augments
+from hex_helper.scoring.matchup_optimizer import get_hero_build_templates
+from hex_helper.ui.playstyle import playstyle_buttons
 from hex_helper.game.models import ChampSelectState
 from hex_helper.scoring.team_comp import (
     BestFiveComp,
@@ -197,6 +200,8 @@ class ChampSelectOverlay(QWidget):
         on_geometry_changed: Callable[[dict[str, Any]], None] | None = None,
         on_subcard_action: Callable[[str, str, dict[str, Any]], None] | None = None,
         on_toggle_bench_snipe: Callable[[str, str], None] | None = None,
+        on_select_playstyle: Callable[[str, str], None] | None = None,
+        current_playstyle: Callable[[], str] | None = None,
     ) -> None:
         super().__init__()
         self._on_pos_changed = on_pos_changed
@@ -207,6 +212,9 @@ class ChampSelectOverlay(QWidget):
         self._on_geometry_changed = on_geometry_changed
         self._on_subcard_action = on_subcard_action
         self._on_toggle_bench_snipe = on_toggle_bench_snipe
+        self._on_select_playstyle = on_select_playstyle
+        self._current_playstyle = current_playstyle
+        self._playstyle_sig: tuple | None = None
         self._bench_snipe_enabled: bool = False
         self._bench_snipe_target_id: str = ""
         self._gesture_start_norm_rect: list[float] | None = None
@@ -330,6 +338,13 @@ class ChampSelectOverlay(QWidget):
         div.setFixedHeight(1)
         div.setStyleSheet("background-color: rgba(200, 170, 110, 75);")
         self.layout_main.addWidget(div)
+
+        self.playstyle_strip = QWidget()
+        self.playstyle_layout = QVBoxLayout(self.playstyle_strip)
+        self.playstyle_layout.setContentsMargins(0, 0, 0, 0)
+        self.playstyle_layout.setSpacing(3)
+        self.playstyle_strip.hide()
+        self.layout_main.addWidget(self.playstyle_strip)
 
         self.rows_scroll = QScrollArea()
         self.rows_scroll.setWidgetResizable(True)
@@ -944,6 +959,52 @@ class ChampSelectOverlay(QWidget):
         self.ensure_on_screen()
         self._layout_corner_grips()
 
+    def refresh_playstyle(self) -> None:
+        state, store = self._last_state, self._last_store
+        if (not state or not state.is_mayhem or not state.my_hero_id or store is None
+                or not self._on_select_playstyle or not self._current_playstyle or not store.is_loaded):
+            self.playstyle_strip.hide()
+            self._playstyle_sig = None
+            return
+        hid = str(state.my_hero_id)
+        band = self._data_band_mode
+        selected = self._current_playstyle()
+        sig = (hid, selected, store.descriptor, band, store.client_locale, self.width(), id(store.playstyle_history))
+        if sig == self._playstyle_sig:
+            return
+        self._playstyle_sig = sig
+        while self.playstyle_layout.count():
+            old = self.playstyle_layout.takeAt(0).widget()
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
+        templates = get_hero_build_templates(store, hid, data_band_mode=band)
+        self.playstyle_strip.setVisible(bool(templates))
+        if not templates:
+            return
+
+        def select(profile: str) -> None:
+            if self._on_select_playstyle and self._last_state and self._last_state.my_hero_id == hid:
+                self._on_select_playstyle(hid, profile)
+                self._playstyle_sig = None
+                self.refresh_playstyle()
+                self._sync_window_height(self._last_rows_content_h)
+
+        self.playstyle_layout.addWidget(playstyle_buttons(store, templates, selected, select, compact=True, hero_id=hid))
+        if selected:
+            picks = recommend_playstyle_augments(store, hid, selected, data_band_mode=band, limit=3)
+            names = [store.display_augment_name(d.base_score.augment_id, d.base_score.name) for d in picks]
+            text = "优先看  " + " · ".join(names) if names else "适配样本不足，局内按实际选项判断"
+            hint = QLabel()
+            hint.setStyleSheet("color:#A2DAD3; background:transparent; border:none; font-size:10px;")
+            hint.ensurePolished()
+            hint.setText(hint.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, self.width() - 38))
+            local_notes = [
+                f"{name} · 同套评分 {d.local_shift:+.1f}" for name, d in zip(names, picks) if d.local_shift
+            ]
+            hint.setToolTip("\n".join([text, "按英雄样本和玩法机制筛选，局内还会考虑已选海克斯与装备", *local_notes]))
+            self.playstyle_layout.addWidget(hint)
+
     def _refresh_last_state(self) -> None:
         if self._last_state is not None and self._last_store is not None and self.isVisible():
             self.update_state(self._last_state, self._last_store, team_comp_analysis=self._last_analysis)
@@ -1016,6 +1077,7 @@ class ChampSelectOverlay(QWidget):
         self._last_density_bucket = self._width_bucket(eff_w)
         self._apply_header_density(eff_w)
         self.setFixedWidth(eff_w)
+        self.refresh_playstyle()
 
         def _make_section_hdr(text: str, accent: str = "#C8AA6E") -> QLabel:
             lbl = QLabel(text)

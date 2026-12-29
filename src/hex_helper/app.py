@@ -52,6 +52,7 @@ from hex_helper.config import (
 from hex_helper.data.aram_balance import get_aram_balance
 from hex_helper.data.aramhex_sync import AramHexSyncer
 from hex_helper.data.hero_signatures import get_hero_signature_db
+from hex_helper.data.playstyles import PLAYSTYLES, base_profile
 from hex_helper.data.provider import DatasetDescriptor
 from hex_helper.data.recap_history import RecapHistoryStore
 from hex_helper.data.locale_pack import (
@@ -80,6 +81,9 @@ from hex_helper.game.lobby_scout import (
 from hex_helper.game.models import ChampSelectState, LiveMatchSnapshot
 from hex_helper.logging_ring import install_match_log_handler
 from hex_helper.scoring.augment_combo import (
+    BONUS_EVENT_CHOICE_IDS as _BONUS_EVENT_CHOICE_IDS,
+    NON_AUGMENT_CHOICE_IDS as _NON_AUGMENT_CHOICE_IDS,
+    STAT_ANVIL_IDS as _STAT_ANVIL_IDS,
     ComboPlan,
     PickerComboVerdict,
     build_combo_plan,
@@ -118,6 +122,7 @@ from hex_helper.scoring.matchup_optimizer import (
     compute_item_buy_now,
     compute_warmog_hp_gap,
     get_hero_build_templates,
+    selected_template,
     infer_hero_profile,
     infer_unified_hero_profile,
     is_valid_plan_item,
@@ -191,9 +196,6 @@ from hex_helper.vision.worker import HexVisionWorker, VisionFrameOutput, VisionT
 _ORIG_SCREEN_CAPTURER = ScreenCapturer
 _ORIG_WINRT_OCR_ENGINE = WinRtOcrEngine
 MAX_AUGMENT_SLOTS: int = 6
-_STAT_ANVIL_IDS: frozenset[str] = frozenset({"1402", "1403", "1404"})
-_BONUS_EVENT_CHOICE_IDS: frozenset[str] = frozenset({"3170", "3171", "3172", "3173"})
-_NON_AUGMENT_CHOICE_IDS: frozenset[str] = _STAT_ANVIL_IDS | _BONUS_EVENT_CHOICE_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +376,8 @@ class HexStateMachine:
         self.allow_plan_overhaul: bool = False
         self.plan_overhaul_reason: str = ""
         self.manual_profile_override: str = ""
+        self.profile_hero_id: str = ""
+        self.profile_band: str = ""
         self.match_headliner_mode: str = "normal"
         self.match_headliner_is_manual: bool = False
         self.active_cards: tuple[DetectedCard, ...] = ()
@@ -409,6 +413,8 @@ class HexStateMachine:
         self.allow_plan_overhaul = False
         self.plan_overhaul_reason = ""
         self.manual_profile_override = ""
+        self.profile_hero_id = ""
+        self.profile_band = ""
         self.match_headliner_mode = "normal"
         self.match_headliner_is_manual = False
         self.active_cards = ()
@@ -648,6 +654,25 @@ class HexStateMachine:
             return False
         self.pending_transmute = None
         return True
+
+    def sync_playstyle(self, hero_id: str | None, favourite: str, band: str) -> None:
+        """Initialise once per hero. An explicit switch back to auto must survive the next poll."""
+        hid = str(hero_id or "")
+        if not hid or (hid == self.profile_hero_id and band == self.profile_band):
+            return
+        if hid == self.profile_hero_id:
+            # Revalidate the current match's choice on a band change, including explicit auto.
+            favourite = self.manual_profile_override
+        self.manual_profile_override = ""
+        if favourite:
+            if not self._store or not self._store.is_loaded:
+                self.profile_hero_id = ""
+                return
+            chosen = selected_template(get_hero_build_templates(self._store, hid, data_band_mode=band), favourite)
+            if chosen:
+                self.manual_profile_override = chosen.choice_id
+        self.profile_hero_id = hid
+        self.profile_band = band
 
     def on_lcu_poll(self, phase: str, cs: ChampSelectState | None) -> StateStepEffects:
         eff = StateStepEffects()
@@ -1653,6 +1678,8 @@ class HexHelperController:
             on_geometry_changed=self._on_overlay_geometry_changed,
             on_subcard_action=lambda card, act, meta: self._on_overlay_subcard_action("champ_select", card, act, meta),
             on_toggle_bench_snipe=self._on_toggle_bench_snipe,
+            on_select_playstyle=self._on_champ_playstyle,
+            current_playstyle=lambda: self.sm.manual_profile_override,
         )
         self.champ_overlay.set_bench_snipe_state(
             bool(not self._commercial and getattr(self.cfg, "bench_snipe_enabled", False)),
@@ -1721,6 +1748,7 @@ class HexHelperController:
         )
         self.lookup_window = LookupWindow(
             cfg=self.cfg,
+            on_favourite_playstyle=self._on_favourite_playstyle,
             on_save_settings=self._on_save_settings,
             on_sync_now=self.start_async_sync,
             on_refresh_assets=self._refresh_assets,
@@ -1800,6 +1828,7 @@ class HexHelperController:
 
         # Start async incremental data sync
         self._stop_event = threading.Event()
+        threading.Thread(target=self._load_local_playstyles, name="HexBuildSamples", daemon=True).start()
         self.start_async_sync()
         if not self._commercial:
             self._refresh_assets(manual=False)
@@ -3454,9 +3483,36 @@ class HexHelperController:
 
     def _on_manual_hero(self, hero_id: str) -> None:
         self.sm.manual_hero_override = hero_id
-        self.sm.manual_profile_override = ""
+        self._sync_hero_playstyle()
         self._rollback_plan_and_advice_for_augment_correction()
         self._refresh_drawer_view()
+
+    def _sync_hero_playstyle(self) -> None:
+        hid = self._active_hero_id()
+        self.sm.sync_playstyle(
+            hid, getattr(self.cfg, "hero_playstyles", {}).get(str(hid), ""), self._current_data_band_mode(),
+        )
+
+    def _on_favourite_playstyle(self, hid: str, profile: str) -> None:
+        favourites = dict(self.cfg.hero_playstyles)
+        if profile:
+            favourites[hid] = profile
+        else:
+            favourites.pop(hid, None)
+        self.cfg.hero_playstyles = favourites
+        save_config(self.cfg)
+        if self.sm.state == GameState.CHAMP_SELECT and self._active_hero_id() == hid:
+            self._on_champ_playstyle(hid, profile)
+            self.champ_overlay.refresh_playstyle()
+
+    def _on_champ_playstyle(self, hid: str, profile: str) -> None:
+        cs = self._last_cs
+        if (self.sm.state != GameState.CHAMP_SELECT or not cs or not cs.is_mayhem
+                or str(cs.my_hero_id) != hid or self._active_hero_id() != hid):
+            return
+        self.sm.profile_hero_id = hid
+        self.sm.manual_profile_override = profile
+        self._companion_actions.set_shop_choice(int(cs.game_id or 0), hid, profile)
 
     def _mark_coach_invalidated(self) -> None:
         """Advance monotonic invalidation epoch so pre-invalidation in-flight replies are rejected."""
@@ -3518,7 +3574,8 @@ class HexHelperController:
         hid = self._active_hero_id()
         band_mode = self._current_data_band_mode()
         prev_pref = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
-        if prev_pref and prev_pref == prof:
+        self.sm.profile_hero_id = str(hid or "")
+        if not prof or prev_pref == prof:
             self.sm.manual_profile_override = ""
             reason = "流派自动适配"
         else:
@@ -3528,15 +3585,22 @@ class HexHelperController:
                 if (hid and self.store.is_loaded)
                 else []
             )
-            lbl = next((t.label for t in templates if t.profile == prof), prof)
+            chosen = selected_template(templates, prof)
+            lbl = chosen.label if chosen else prof
             reason = f"手动流派：{lbl}"
         self.sm.invalidate_build_plan(reason=reason)
+        self._last_combo_verdict = None
+        self._last_picker_gate_skipped_hint = ""
+        self._cancel_inflight_picker_coach()
         self._latest_advice = None
         self._mark_coach_invalidated()
         self.edge_drawer.set_coach_advice(None)
         self._last_drawer_refresh_sig = None
         self._save_match_state()
         self._refresh_drawer_view()
+        if (self.sm.state == GameState.AUGMENT_PICKING and self.sm.active_cards
+                and not self._overlays_hidden_by_user and not self._is_full_locked()):
+            self._render_augment_badges(self.sm.active_cards)
         if (
             self.sm.state in (GameState.IN_GAME, GameState.AUGMENT_PICKING)
             and hid
@@ -3655,7 +3719,7 @@ class HexHelperController:
                 data_band_mode=band_mode,
             )
             default_prof = _infer_static_default_profile(self.store, hid, data_band_mode=band_mode)
-            if len(templates) >= 2 and new_prof != default_prof:
+            if len({t.profile for t in templates}) >= 2 and new_prof != default_prof:
                 aug = self.store.get_augment(aug_id)
                 reason = f"海克斯变阵：{aug.name if aug else aug_id}"
                 self.sm.invalidate_build_plan(reason=reason)
@@ -5642,7 +5706,7 @@ class HexHelperController:
             band_mode = self._current_data_band_mode()
             gt_now = float(self._current_game_time_s() or 0.0)
             pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
-            active_prof = pref_prof or infer_unified_hero_profile(
+            active_prof = base_profile(pref_prof) or infer_unified_hero_profile(
                 hid_active or None,
                 self.store,
                 my_items=my_items,
@@ -6277,7 +6341,9 @@ class HexHelperController:
             if lock_id and is_valid_plan_item(self.store, lock_id) and not self.sm.locked_next_item:
                 self.sm.locked_next_item = lock_id
             restored_prof = str(data.get("manual_profile_override") or "").strip().upper()
-            if restored_prof and not self.sm.manual_profile_override:
+            if ("manual_profile_override" in data and str(data.get("hero_id") or "") == self._active_hero_id()
+                    and (not restored_prof or restored_prof in PLAYSTYLES)):
+                self.sm.profile_hero_id = str(data["hero_id"])
                 self.sm.manual_profile_override = restored_prof
             restored_hl = normalize_headliner_id(data.get("match_headliner_mode"))
             if restored_hl != "normal" and normalize_headliner_id(getattr(self.sm, "match_headliner_mode", "normal")) == "normal":
@@ -6575,13 +6641,15 @@ class HexHelperController:
         if not hid or not self.store.is_loaded:
             self._last_smart_gate_eval["reason"] = "no_hero_or_store"
             return False, ""
-        hero = self.store.get_hero(hid)
+        band_mode = self._current_data_band_mode() if hasattr(self, "_current_data_band_mode") else "all"
+        band_kwargs = {"band_mode": band_mode} if band_mode != "all" else {}
+        hero = self.store.get_hero(hid, **band_kwargs)
         hero_wr = hero.win_rate if hero else 0.50
 
         if scored_cards is None:
             scored_cards = []
             for c in cards:
-                st = self.store.get_hero_augment_stat(hid, c.augment.augment_id)
+                st = self.store.get_hero_augment_stat(hid, c.augment.augment_id, **band_kwargs)
                 rdist = self.store.get_hero_rarity_distribution(hid, c.augment.rarity)
                 sc = score_hero_augment(
                     augment_id=c.augment.augment_id,
@@ -6620,7 +6688,6 @@ class HexHelperController:
 
         last_live = getattr(self, "_last_live", None)
         my_items = last_live.my_player.item_ids if (last_live and getattr(last_live, "my_player", None)) else ()
-        band_mode = self._current_data_band_mode() if hasattr(self, "_current_data_band_mode") else "all"
         my_stats = self._current_my_stats() if hasattr(self, "_current_my_stats") else None
         gt_s = float(self._current_game_time_s() or 0.0) if hasattr(self, "_current_game_time_s") else 0.0
         my_lvl = (
@@ -6748,7 +6815,7 @@ class HexHelperController:
             return False, ""
 
         # Check transformative fork (non-S transformative card or build-profile shift vs top1/baseline)
-        base_prof = pref_prof or (
+        base_prof = base_profile(pref_prof) or (
             infer_unified_hero_profile(
                 hid,
                 self.store,
@@ -8302,18 +8369,39 @@ class HexHelperController:
         except Exception:
             pass
 
-    def _on_passive_game_detail(self, detail: dict[str, Any]) -> None:
+    def _load_local_playstyles(self) -> None:
+        try:
+            self.local_elo_store.load_playstyle_history()
+            if not self._stop_event.is_set():
+                self.ui_invoker.invoke.emit(self._publish_local_playstyles)
+        except Exception as exc:
+            logger.debug("Local build samples unavailable: %s", exc)
+
+    def _publish_local_playstyles(self) -> None:
+        """Publish the latest completed snapshot, even if worker notifications arrive out of order."""
+        if self._stop_event.is_set():
+            return
+        history = self.local_elo_store.playstyle_history
+        if self.store.playstyle_history is history:
+            return
+        self.store.playstyle_history = history
+        self.lookup_window.refresh_playstyle_history()
+        if self.sm.state == GameState.CHAMP_SELECT:
+            self.champ_overlay.refresh_playstyle()
+
+    def _on_passive_game_detail(self, detail: dict[str, Any], *, dataset_mode: str = "normal") -> None:
         """Passively record an already-fetched 10-player match detail into local relation/Elo graph."""
         store = getattr(self, "local_elo_store", None)
         if store is None or not isinstance(detail, dict):
             return
         try:
-            added, summary = store.record_lcu_game_detail(detail)
+            added, summary = store.record_lcu_game_detail(detail, dataset_mode=dataset_mode)
         except Exception as exc:
             logger.debug("Passive game detail recording failed: %s", exc)
             return
         if added and not self._stop_event.is_set():
             def _notify() -> None:
+                self._publish_local_playstyles()
                 lw = getattr(self, "lookup_window", None)
                 if lw is not None and hasattr(lw, "set_puzzle_summary"):
                     lw.set_puzzle_summary(summary, status_note="已自动收录本局关系网 +1")
@@ -8328,6 +8416,8 @@ class HexHelperController:
         if getattr(self, "_last_passively_recorded_gid", 0) == gid:
             return
         self._last_passively_recorded_gid = gid
+        # Capture the mode before the delayed worker runs and the lobby resets.
+        dataset_mode = "first-prismatic" if getattr(self, "_match_is_first_prismatic", False) else "normal"
         scout_lcu, should_close = self._make_lobby_scout_lcu()
 
         def _worker(target_gid: int, lcu_handle: Any, close_after: bool) -> None:
@@ -8339,7 +8429,7 @@ class HexHelperController:
                     return
                 detail = get_detail(target_gid)
                 if isinstance(detail, dict):
-                    self._on_passive_game_detail(detail)
+                    self._on_passive_game_detail(detail, dataset_mode=dataset_mode)
             except Exception as exc:
                 logger.debug("Passive EOG match record failed for %s: %s", target_gid, exc)
             finally:
@@ -8847,6 +8937,8 @@ class HexHelperController:
                 self._snowball_in_flight = False
                 if self._stop_event.is_set():
                     return
+                if added > 0:
+                    self._publish_local_playstyles()
                 lw_inner = getattr(self, "lookup_window", None)
                 if lw_inner is not None:
                     if hasattr(lw_inner, "set_puzzle_crawling"):
@@ -8896,6 +8988,8 @@ class HexHelperController:
             def _apply() -> None:
                 if self._stop_event.is_set():
                     return
+                if added > 0:
+                    self._publish_local_playstyles()
                 lw_inner = getattr(self, "lookup_window", None)
                 if lw_inner is not None and hasattr(lw_inner, "set_puzzle_summary"):
                     note = err_msg or f"已合并群友拼图 +{added} 局"
@@ -8920,7 +9014,7 @@ class HexHelperController:
             if lw is not None and hasattr(lw, "set_puzzle_summary"):
                 lw.set_puzzle_summary(
                     store.summary(),
-                    status_note=f"已导出 {count} 局零隐私拼图（发群友导入即可合并）",
+                    status_note=f"已导出 {count} 局对局拼图，包含玩家哈希和战绩，请仅分享给可信亲友",
                 )
         except Exception as exc:
             logger.debug("Export Elo puzzle failed: %s", exc)
@@ -9281,6 +9375,7 @@ class HexHelperController:
             self._last_live_level = cur_level
 
         eff = self.sm.on_live_snapshot(live_snap, resolved_hid, time.monotonic(), store=self.store)
+        self._sync_hero_playstyle()
         if degraded_2999:
             self.sm.is_degraded_2999 = True
         if eff.state_changed and self.sm.state == GameState.IN_GAME:
@@ -9600,7 +9695,6 @@ class HexHelperController:
         )
         if fin_gid > 0:
             self._last_finished_game_id = fin_gid
-            self._passive_record_finished_match(fin_gid)
         if isinstance(eog_snap, dict):
             if resolved_won not in (0, 1) and int(eog_snap.get("won", -1)) in (0, 1):
                 resolved_won = int(eog_snap["won"])
@@ -9631,6 +9725,10 @@ class HexHelperController:
                     first_aug = self.store.get_augment(self.sm.selected_augments[0])
                     if first_aug is not None:
                         self._match_is_first_prismatic = first_aug.rarity == "prismatic"
+
+        # A player reconnecting mid-game may only learn the first card at settlement.
+        if fin_gid > 0:
+            self._passive_record_finished_match(fin_gid)
 
         devlab_on = bool(getattr(self, "_devlab_active", False))
         if devlab_on:
@@ -9887,6 +9985,8 @@ class HexHelperController:
 
         prev_sm_state = self.sm.state
         self.sm.on_lcu_poll(phase, cs)
+        if self.sm.state == GameState.CHAMP_SELECT:
+            self._sync_hero_playstyle()
         self._last_cs = cs if self.sm.state == GameState.CHAMP_SELECT else None
         if self.sm.state != GameState.CHAMP_SELECT:
             self._champ_closed_by_user_in_session = False
@@ -11480,12 +11580,14 @@ class HexHelperController:
                 self.combo_overlay.hide()
             return
         hid = self._active_hero_id()
-        hero = self.store.get_hero(hid) if hid else None
+        band_mode = self._current_data_band_mode()
+        band_kwargs = {"band_mode": band_mode} if band_mode != "all" else {}
+        hero = self.store.get_hero(hid, **band_kwargs) if hid else None
         hero_wr = hero.win_rate if hero else 0.50
 
         scored_cards: list[tuple[DetectedCard, AugmentScore]] = []
         for c in cards:
-            st = self.store.get_hero_augment_stat(hid, c.augment.augment_id) if hid else None
+            st = self.store.get_hero_augment_stat(hid, c.augment.augment_id, **band_kwargs) if hid else None
             rdist = self.store.get_hero_rarity_distribution(hid, c.augment.rarity) if hid else None
             sc = score_hero_augment(
                 augment_id=c.augment.augment_id,
@@ -11521,7 +11623,6 @@ class HexHelperController:
         )
         my_gold_val = float(getattr(self._last_live, "current_gold", 0.0) or 0.0) if self._last_live else 0.0
         gt_s = float(self._current_game_time_s() or 0.0)
-        band_mode = self._current_data_band_mode()
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
         round_idx = effective_augment_round(len(self.sm.selected_augments), my_lvl)
         if is_bonus_offer:
@@ -11693,8 +11794,6 @@ class HexHelperController:
                 self._pending_reroll_slots = None
 
         sp_db = get_special_augment_db()
-        band_mode = self._current_data_band_mode()
-        pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
         hero_prof = (
             infer_unified_hero_profile(
                 hid,
@@ -11881,7 +11980,7 @@ class HexHelperController:
         threat: MatchupThreatProfile | None = None
         dyn_recs: list[DynamicItemRec] = []
         next_plan: NextBuyPlan | None = None
-        active_prof = pref_prof
+        active_prof = base_profile(pref_prof)
         if hid and self.store.is_loaded:
             hl_threat_override: MatchupThreatProfile | None = None
             if hl_mode != "normal":
@@ -11996,7 +12095,7 @@ class HexHelperController:
                         selected_augments=self.sm.selected_augments,
                     )
             active_prof = (
-                pref_prof
+                base_profile(pref_prof)
                 or (getattr(next_plan, "active_profile", "") if next_plan is not None else "")
                 or infer_unified_hero_profile(
                     hid,
@@ -12079,10 +12178,12 @@ class HexHelperController:
             if (hid and self.store.is_loaded)
             else []
         )
+        picked = selected_template(arch_templates, pref_prof)
+        shown = picked or next((t for t in arch_templates if t.profile == active_prof), None)
         self.edge_drawer.set_archetype_options(
             arch_templates,
-            active_prof,
-            is_manual=bool(pref_prof and any(t.profile == pref_prof for t in arch_templates)),
+            shown.choice_id if shown else active_prof,
+            is_manual=picked is not None,
         )
         try:
             self.edge_drawer.refresh_match_view(
@@ -12541,12 +12642,13 @@ class HexHelperController:
                 return None
         self._last_picker_gate_skipped_hint = ""
 
-        hero = self.store.get_hero(hid) if hid else None
+        band_mode = self._current_data_band_mode()
+        band_kwargs = {"band_mode": band_mode} if band_mode != "all" else {}
+        hero = self.store.get_hero(hid, **band_kwargs) if hid else None
         my_items = self._last_live.my_player.item_ids if (self._last_live and self._last_live.my_player) else ()
         my_gold = self._last_live.current_gold if self._last_live else 0.0
         my_stats = self._current_my_stats()
         gt_s = float(self._current_game_time_s() or 0.0)
-        band_mode = self._current_data_band_mode()
         pref_prof = str(getattr(self.sm, "manual_profile_override", "") or "").strip().upper()
         my_lvl_tc = (
             int(getattr(self._last_live.my_player, "level", 0) or 0)
@@ -12555,7 +12657,7 @@ class HexHelperController:
         )
         round_idx_tc = effective_augment_round(len(self.sm.selected_augments), my_lvl_tc)
         active_prof_payload = (
-            pref_prof
+            base_profile(pref_prof)
             or (self._last_next_plan.active_profile if getattr(self, "_last_next_plan", None) is not None else "")
             or (
                 infer_unified_hero_profile(
@@ -12579,7 +12681,7 @@ class HexHelperController:
         active_card_ids = tuple(str(c.augment.augment_id) for c in self.sm.active_cards)
         scored_cards_tc: list[tuple[DetectedCard, AugmentScore]] = []
         for c in self.sm.active_cards:
-            st = self.store.get_hero_augment_stat(hid, c.augment.augment_id) if hid else None
+            st = self.store.get_hero_augment_stat(hid, c.augment.augment_id, **band_kwargs) if hid else None
             rdist = self.store.get_hero_rarity_distribution(hid, c.augment.rarity) if hid else None
             sc = score_hero_augment(
                 c.augment.augment_id,
@@ -12871,8 +12973,12 @@ class HexHelperController:
             )
         if active_prof_payload:
             committed_plan_payload["selected_archetype"] = active_prof_payload
+        playstyle_hint = {}
         if hid and self.store.is_loaded:
             arch_templates = get_hero_build_templates(self.store, hid, data_band_mode=band_mode)
+            chosen = selected_template(arch_templates, pref_prof)
+            if chosen:
+                playstyle_hint = chosen.to_coach_hint(self.store, self.sm.selected_augments)
             if len(arch_templates) >= 2:
                 committed_plan_payload["available_archetypes"] = [t.label for t in arch_templates]
         if last_plan is not None and getattr(last_plan, "is_full_build", False):
@@ -12939,7 +13045,7 @@ class HexHelperController:
                 profile=active_prof_payload,
                 my_items=my_items,
             ),
-            hero_signature_hint=(
+            hero_signature_hint=playstyle_hint or (
                 sig.to_coach_dict(self.store)
                 if (hid and (sig := get_hero_signature_db().get(hid, hero.name if hero else "")) is not None)
                 else {}

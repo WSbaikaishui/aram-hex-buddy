@@ -9,6 +9,7 @@ from typing import Any, Sequence
 from hex_helper.data.augment_combos import get_augment_combo_db
 from hex_helper.data.hero_signatures import get_hero_signature_db
 from hex_helper.data.item_exclusions import get_item_exclusion_db
+from hex_helper.data.playstyles import PLAYSTYLES, Playstyle, base_profile
 from hex_helper.data.provider import ItemRecStat, ItemStaticInfo
 from hex_helper.data.special_builds import (
     SUPPORT_TANK_AURA_ITEM_IDS,
@@ -176,13 +177,7 @@ def _owned_unstacked_tear_base_ids(my_items: Sequence[str]) -> set[str]:
         if base in _TEAR_BASE_IDS:
             owned_unstacked.add(base)
     return owned_unstacked
-_TEMPLATE_PROFILE_LABELS: dict[str, str] = {
-    "TANK": "重装坦",
-    "AP": "AP法强",
-    "AD": "物理AD",
-    "SUPPORT": "软辅",
-    "HYBRID": "双修",
-}
+
 
 ARMOR_PEN_ITEMS = {"3036", "3033", "3071", "6694", "3035"}
 HP_SHRED_ITEMS = {"3153", "6653"}
@@ -410,6 +405,29 @@ class HeroBuildTemplate:
     source: str  # "bigdata" | "preset"
     win_rate: float | None = None
     games: int = 0
+    focus_axes: tuple[str, ...] = ()
+    required_augment_id: str = ""
+    variant: str = ""
+
+    @property
+    def choice_id(self) -> str:
+        return self.variant or self.profile
+
+    def to_coach_hint(self, store: DataStore, selected_augments: Sequence[str]) -> dict[str, Any]:
+        hint: dict[str, Any] = {"archetype": f"本局手选 · {self.label}"}
+        if self.required_augment_id and self.required_augment_id not in selected_augments:
+            hint["note"] = "尚未拿到玩法所需的海克斯，暂缓专属出装"
+            return hint
+        items = [f"{store.get_item_info(i).name}({i})" for i in self.items]
+        hint.update(starter_items=items[:1], signature_items=items[1:])
+        return hint
+
+
+def selected_template(templates: Sequence[HeroBuildTemplate], choice: str) -> HeroBuildTemplate | None:
+    """A specific preference must not silently turn into a different build after a patch."""
+    key = str(choice or "").strip().upper()
+    exact = next((t for t in templates if t.choice_id == key), None)
+    return exact or next((t for t in templates if t.profile == key), None)
 
 
 _PROFILE_CN_LABELS: dict[str, str] = {
@@ -723,6 +741,29 @@ def _classify_items_profile(
     return "AD"
 
 
+def build_style_identity(
+    store: DataStore, profile: str, items: Sequence[str],
+) -> Playstyle:
+    """Specialise a broad optimisation profile only when its actual core supports it."""
+    ids = {normalize_item_id(i) for i in items}
+    tags = [set(store.get_item_info(i).tags or ()) for i in items]
+    if profile == "TANK" and sum("OnHit" in t for t in tags) >= 2:
+        return PLAYSTYLES["TANK_ONHIT"]
+    if profile == "AD":
+        if "3031" in ids or sum("CriticalStrike" in t for t in tags) >= 2:
+            return PLAYSTYLES["AD_CRIT"]
+        if "3124" in ids or sum("OnHit" in t for t in tags) >= 2:
+            return PLAYSTYLES["AD_ONHIT"]
+        if sum("ArmorPenetration" in t for t in tags) >= 2:
+            return PLAYSTYLES["AD_PEN"]
+    if profile == "AP":
+        if ids & {"6653", "2503"}:
+            return PLAYSTYLES["AP_BURN"]
+        if "4645" in ids and ids & {"3089", "4646"}:
+            return PLAYSTYLES["AP_BURST"]
+    return PLAYSTYLES[profile]
+
+
 def get_hero_build_templates(
     store: DataStore | None,
     hero_id: str | int | None,
@@ -736,7 +777,7 @@ def get_hero_build_templates(
     band_mode = _normalize_band_mode(data_band_mode)
     core_builds = _store_get_core_builds(store, hid, band_mode)[:6]
 
-    grouped: dict[str, list[tuple[Any, tuple[str, ...]]]] = {}
+    grouped: dict[str, list[tuple[Any, tuple[str, ...], Playstyle]]] = {}
     for cb in core_builds:
         clean_items: list[str] = []
         for raw_iid in cb.items:
@@ -745,42 +786,54 @@ def get_hero_build_templates(
                 continue
             if store.static.items and not _item_in_static_catalog(store, nid):
                 continue
+            # The mode-specific raw ID may be available even if its base ID is not.
+            if store.static.items and not store.get_item_info(raw_iid).aram_available:
+                continue
             if any(
                 items_mutually_exclusive_in_plan(nid, prev, store=store)
                 for prev in clean_items
             ):
                 continue
             clean_items.append(nid)
-        if not clean_items:
+        # A truncated build cannot inherit the complete build's win rate or profile.
+        if not clean_items or len(clean_items) != len(cb.items):
             continue
         prof = _classify_items_profile(store, clean_items)
-        grouped.setdefault(prof, []).append((cb, tuple(clean_items)))
+        style = build_style_identity(store, prof, clean_items)
+        grouped.setdefault(prof, []).append((cb, tuple(clean_items), style))
 
     templates: list[HeroBuildTemplate] = []
+    alternatives: list[HeroBuildTemplate] = []
     seen_profiles: set[str] = set()
-    for prof, cands in grouped.items():
+
+    def representative(cands: list[tuple[Any, tuple[str, ...], Playstyle]]) -> HeroBuildTemplate:
         elig = [c for c in cands if c[0].games >= 15000] or cands
-        best_wr = max(c[0].win_rate for c in elig)
-        near_top = [c for c in elig if (best_wr - c[0].win_rate) <= 0.015] or elig
-        chosen_cb, chosen_items = max(near_top, key=lambda c: (c[0].win_rate, c[0].games))
-        seen_profiles.add(prof)
-        templates.append(
-            HeroBuildTemplate(
-                profile=prof,
-                label=_TEMPLATE_PROFILE_LABELS.get(prof, prof),
-                items=chosen_items,
-                source="bigdata",
-                win_rate=float(chosen_cb.win_rate),
-                games=int(chosen_cb.games),
-            )
+        cb, items, style = max(elig, key=lambda c: (c[0].win_rate, c[0].games))
+        return HeroBuildTemplate(
+            profile=style.profile, variant=style.key, label=style.label, items=items,
+            source="bigdata", win_rate=float(cb.win_rate), games=int(cb.games),
+            focus_axes=style.axes,
         )
+
+    for prof, cands in grouped.items():
+        primary = representative(cands)
+        templates.append(primary)
+        seen_profiles.add(prof)
+        # Preserve one place per damage profile. Use spare pages for genuinely
+        # different mechanics (e.g. crit vs on-hit), not small purchase permutations.
+        for variant in dict.fromkeys(c[2] for c in cands):
+            if variant.axes == primary.focus_axes:
+                continue
+            same_style = [c for c in cands if c[2] == variant and c[0].games >= 300]
+            if same_style:
+                alternatives.append(representative(same_style))
 
     hero = _store_get_hero(store, hid, band_mode)
     sig = get_hero_signature_db().get(hid, hero.name if hero is not None else "")
     if sig is not None and sig.alt_templates:
         for alt in sig.alt_templates:
             prof = str(alt.profile or "").strip().upper()
-            if not prof or prof in seen_profiles:
+            if prof not in PLAYSTYLES or prof in seen_profiles:
                 continue
             alt_items: list[str] = []
             for raw_iid in alt.items:
@@ -795,18 +848,25 @@ def get_hero_build_templates(
                 ):
                     continue
                 alt_items.append(nid)
-            if not alt_items:
+            if not alt_items or len(alt_items) != len(alt.items):
                 continue
             seen_profiles.add(prof)
+            style = build_style_identity(store, prof, alt_items)
             templates.append(
                 HeroBuildTemplate(
                     profile=prof,
-                    label=alt.label or _TEMPLATE_PROFILE_LABELS.get(prof, prof),
+                    label=alt.label or style.label,
                     items=tuple(alt_items),
                     source="preset",
+                    focus_axes=style.axes,
+                    required_augment_id=alt.required_augment_id,
                 )
             )
-    return templates
+    alternatives.sort(key=lambda t: t.games, reverse=True)
+    for alt in alternatives:
+        if not any(t.focus_axes == alt.focus_axes for t in templates):
+            templates.append(alt)
+    return templates[:3]
 
 
 def _accumulate_weighted_core_build_archetypes(
@@ -882,8 +942,13 @@ def _detect_build_pivot(
     band_mode = _normalize_band_mode(data_band_mode)
     default_profile = _infer_static_default_profile(store, hero_id, data_band_mode=band_mode)
     from_cn = _PROFILE_CN_LABELS.get(default_profile, default_profile)
-    pref = (preferred_profile or "").strip().upper()
-    if not selected_augments and not (pref and pref != default_profile):
+    pref = base_profile(preferred_profile)
+    if pref in _PROFILE_CN_LABELS:
+        if pref == default_profile:
+            return "", "", ""
+        to_label = f"{_PROFILE_CN_LABELS[pref]}流"
+        return from_cn, to_label, f"⚡ 已按手动选择切换{to_label}（替代常规{from_cn}）"
+    if not selected_augments:
         return "", "", ""
 
     specials = _resolve_special_builds_for_hero(store, selected_augments, hero_id, band_mode=band_mode)
@@ -908,11 +973,6 @@ def _detect_build_pivot(
                     to_clean = arch[:-1] if arch.endswith("流") else arch
                     to_label = f"{to_clean}流" if to_clean else "专属流"
                     return from_cn, to_label, f"⚡ 已按【{sp.name}】切换{to_label}（替代常规{from_cn}）"
-
-    if pref and pref != default_profile:
-        to_cn = _PROFILE_CN_LABELS.get(pref, pref)
-        to_label = f"{to_cn}流"
-        return from_cn, to_label, f"⚡ 已按手动选择切换{to_label}（替代常规{from_cn}）"
 
     return "", "", ""
 
@@ -953,7 +1013,7 @@ def infer_unified_hero_profile(
     champion's static core-build prior as completed items are purchased
     (``prior_weight = max(0.25, 1.0 - 0.25 * completed_count)``).
     """
-    pref = str(preferred_profile or "").strip().upper()
+    pref = base_profile(preferred_profile)
     if pref in ("AP", "AD", "TANK", "SUPPORT", "HYBRID"):
         return pref
 
@@ -962,12 +1022,13 @@ def infer_unified_hero_profile(
     owned_augs = [str(a).strip() for a in selected_augments if str(a).strip()]
     owned_aug_set = set(owned_augs)
 
+    gated_out: set[str] = set()
     if owned_augs:
-        override = _detect_profile_override_for_hero(
-            store, owned_augs, hid or None, band_mode=band_mode
-        )
-        if override:
-            return override
+        for entry in _resolve_special_builds_for_hero(store, owned_augs, hid or None, band_mode=band_mode):
+            if entry.shifts_profile:
+                return entry.shifts_profile
+            if entry.force_item_gate and not entry.force_items:
+                gated_out.add(entry.augment_id)
 
     ad_s = 0.0
     ap_s = 0.0
@@ -1022,6 +1083,10 @@ def infer_unified_hero_profile(
     if owned_augs:
         cdb = get_augment_combo_db()
         for aid in owned_augs:
+            # A failed hero-specific item gate must not trigger the same forced
+            # profile switch indirectly via generic combo votes.
+            if aid in gated_out:
+                continue
             axes = cdb.get_axes(aid)
             aug_ad = aug_ap = aug_tk = aug_sp = 0.0
             for ax in axes:
@@ -2291,7 +2356,16 @@ def optimize_next_items(
             )
     core_builds = _store_get_core_builds(store, hid, band_mode)
     templates = get_hero_build_templates(store, hid, data_band_mode=band_mode)
-    active_template = next((t for t in templates if t.profile == profile), None)
+    active_template = (selected_template(templates, preferred_profile) if preferred_profile
+                       else next((t for t in templates if t.profile == profile), None))
+    preferred_next = ""
+    if (preferred_profile and active_template
+            and (not active_template.required_augment_id or active_template.required_augment_id in selected_augments)):
+        preferred_next = next((normalize_item_id(i) for i in active_template.items
+                               if not item_is_owned(i, my_items)
+                               and not is_item_mutually_exclusive_with_owned(
+                                   i, my_items, selected_augments=selected_augments, store=store
+                               )), "")
     profile_core_builds = [
         cb for cb in core_builds if _classify_items_profile(store, cb.items) == profile
     ]
@@ -2558,6 +2632,7 @@ def optimize_next_items(
         if (
             profile == "TANK"
             and not is_support_item
+            and norm_i != preferred_next
             and norm_i not in special_force_ids
             and norm_i not in warmog_cod.exempt_ids
             and norm_i not in unowned_upgrade_single_targets
@@ -2983,7 +3058,17 @@ def optimize_next_items(
         _eff_suppress_core = suppress_core or is_unneeded_gw or is_unneeded_sb
 
         # Slot-ordered big-data core progression (smoothly scaled & suppressed when gated/unneeded)
-        if not _eff_suppress_core and pop_bonus_scale > 0.0:
+        if (iid == preferred_next and not _eff_suppress_core and not suppress_plan
+                and not survival_emergency and not has_unowned_force_special and owned_complete_count < 3):
+            # The player selected this route. Its next core should not lose all
+            # progression weight just because it is less popular across other builds.
+            manual_add = 7.5 if owned_complete_count == 0 else 5.0
+            score += manual_add
+            if collect_breakdown:
+                core_delta = manual_add
+            tags.append("所选流派核心")
+            reasons.append(f"{active_template.label} · 下一件核心装")
+        elif not preferred_next and not _eff_suppress_core and pop_bonus_scale > 0.0:
             if owned_complete_count == 0 and iid in consensus_starters:
                 _core_add = (1.8 if (has_unowned_force_special and iid not in special_exempt) else 3.2) * pop_bonus_scale
                 score += _core_add
@@ -4366,12 +4451,17 @@ def build_next_buy_plan(
         owned_complete_cnt = len(inv.complete_items)
         pad_candidates: list[str] = []
         templates = get_hero_build_templates(store, str(hero_id), data_band_mode=band_mode)
-        active_tmpl = next((t for t in templates if t.profile == profile), None)
+        active_tmpl = (selected_template(templates, preferred_profile) if preferred_profile
+                       else next((t for t in templates if t.profile == profile), None))
+        if preferred_profile and active_tmpl and (
+            not active_tmpl.required_augment_id or active_tmpl.required_augment_id in selected_augments
+        ):
+            pad_candidates.extend(active_tmpl.items)
         for cb in _store_get_core_builds(store, str(hero_id), band_mode):
             if _classify_items_profile(store, cb.items) == profile:
                 pad_candidates.extend(cb.items)
                 break
-        if not pad_candidates and active_tmpl is not None:
+        if not pad_candidates and active_tmpl is not None and not active_tmpl.required_augment_id:
             pad_candidates.extend(active_tmpl.items)
         if not pad_candidates and active_tmpl is None:
             for cb in _store_get_core_builds(store, str(hero_id), band_mode)[:1]:
@@ -4992,7 +5082,7 @@ def _resolve_trace_profile(
     preferred_profile: str = "",
 ) -> str:
     if (preferred_profile or "").strip():
-        return (preferred_profile or "").strip().upper()
+        return base_profile(preferred_profile)
     hid = str(hero_id or "").strip()
     if hid or selected_augments or my_items:
         return _infer_hero_profile(store, hid, my_items, selected_augments)

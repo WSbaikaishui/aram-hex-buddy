@@ -21,6 +21,7 @@ class AltBuildTemplate:
     profile: str
     label: str
     items: tuple[str, ...]
+    required_augment_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,7 +92,11 @@ class HeroSignatureDatabase:
                 alt_items = tuple(str(x).strip() for x in (raw_alt.get("items") or []) if str(x).strip())
                 if prof in ("AP", "AD", "TANK", "SUPPORT", "HYBRID") and alt_items:
                     lbl = str(raw_alt.get("label", "")).strip() or prof
-                    parsed_alts.append(AltBuildTemplate(profile=prof, label=lbl, items=alt_items))
+                    required = str(raw_alt.get("required_augment_id") or "").strip()
+                    parsed_alts.append(AltBuildTemplate(
+                        profile=prof, label=lbl, items=alt_items,
+                        required_augment_id=required if required.isdigit() else "",
+                    ))
             entry = HeroSignatureBuild(
                 hero_id=str(item.get("hero_id", "")),
                 name=str(item.get("name", "")),

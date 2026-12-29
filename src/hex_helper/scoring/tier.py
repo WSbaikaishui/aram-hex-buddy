@@ -6,6 +6,8 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+from hex_helper.data.playstyle_stats import CardComparison
+
 DEFAULT_PRIOR_K = 100.0
 LATE_STACKER_AUGMENT_DISCOUNTS: dict[str, float] = {
     "1353": -8.5,  # 坦克引擎：第4轮/11.5分钟后叠层周期不足
@@ -210,6 +212,8 @@ class UnifiedAugmentDecision:
     shift_reason: str
     is_best: bool = False
     overridden_by_combo: bool = False
+    local_comparison: CardComparison | None = None
+    local_shift: float = 0.0
 
 
 def compute_hex_score(score: AugmentScore) -> float:
@@ -271,7 +275,7 @@ def rank_picker_cards(
             combo_shift = min(11.5, max(5.5, raw_cd * 0.85))
             shift_kind = "synergy"
             shift_reason = str(getattr(vc, "reason", "") or "")
-        elif verdict_name == "synergy":
+        elif verdict_name == "synergy" and not (verdict_label == "流派适配" and sc.games < 30):
             combo_shift = min(7.5, max(3.0, raw_cd * 0.75))
             shift_kind = "synergy"
             shift_reason = str(getattr(vc, "reason", "") or "")
@@ -323,11 +327,26 @@ def rank_picker_cards(
                     shift_kind = "synergy" if pair_shift > 0 else "conflict"
                     shift_reason = f"实测配对胜率 {p_delta * 100:+.1f}% ({p_games}场)"
 
-        total_shift = round(combo_shift + pair_shift, 1)
+        # Local evidence is a small, separate score term. It must not manufacture
+        # synergy, lift weak cards through the reroll guard, or undo a conflict.
+        comparison = getattr(vc, "local_comparison", None)
+        local_shift = 0.0
+        if (isinstance(comparison, CardComparison) and sc.games >= 300 and not sc.low_sample
+                and verdict_name in ("neutral", "synergy") and combo_shift >= 0 and pair_shift >= 0
+                and not late_stacker_applied and not is_stat_overflow):
+            local_shift = comparison.score_shift
+            if local_shift > 0 and (sc.is_below_rarity_par if sc.percentile is not None else sc.delta < 0):
+                local_shift = 0.0
+        rule_shift = round(combo_shift + pair_shift, 1)
+        total_shift = round(rule_shift + local_shift, 1)
         final_hex = round(max(10.0, min(99.5, base_hex + total_shift)), 1)
         effective_delta = round(sc.delta + total_shift / 620.0, 5)
 
-        if total_shift >= 1.5 and shift_kind == "gamble":
+        if local_shift and abs(rule_shift) < 1.5:
+            shift_label = f"同套 {local_shift:+.1f}"
+        elif total_shift >= 1.5 and verdict_label == "流派适配":
+            shift_label = f"适配 ↑{total_shift:.1f}"
+        elif total_shift >= 1.5 and shift_kind == "gamble":
             shift_label = f"高上限 ↑{total_shift:.1f}"
         elif total_shift >= 1.5:
             shift_label = f"联动 ↑{total_shift:.1f}"
@@ -349,6 +368,8 @@ def rank_picker_cards(
                 "base_hex_score": base_hex,
                 "combo_shift": combo_shift,
                 "pair_shift": pair_shift,
+                "local_comparison": comparison,
+                "local_shift": local_shift,
                 "total_shift": total_shift,
                 "final_hex_score": final_hex,
                 "effective_delta": effective_delta,
@@ -439,6 +460,8 @@ def rank_picker_cards(
                 base_hex_score=float(p["base_hex_score"]),
                 combo_shift=float(p["combo_shift"]),
                 pair_shift=float(p["pair_shift"]),
+                local_comparison=p["local_comparison"],
+                local_shift=p["local_shift"],
                 final_hex_score=float(p["final_hex_score"]),
                 effective_delta=float(p["effective_delta"]),
                 shift_kind=str(p["shift_kind"]),

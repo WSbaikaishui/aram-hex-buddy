@@ -4,6 +4,8 @@
 > - **去商业化 & 零隐私上报**：默认关闭遥测上报、无付费登录/积分墙、无启动静默强更、移除默认 `127.0.0.1:7900` 代理硬编码。
 > - **多后端 10 人实时 AI 参谋**：在「AI 参谋」页可自由切换 **Gemini API 直连**（可选填自定义 `Base URL`）、**Antigravity CLI（本机 `agy` 登录态无头模式）** 或 **OpenAI 兼容接口**（DeepSeek / OpenRouter / 硅基流动 / OneAPI / 本地 Ollama 等）；不配 AI 时纯本地 5ms 大数据引擎也可独立完整运行。
 > - **国服最新 16.24 大数据免代理直连**：内置 `cdn.jsdelivr.net` / `fastly.jsdelivr.net` / GitHub 自动镜像回退，自动同步最新 `czgreat/aramhex-data`。
+> - **按想玩的流派选海克斯和装备**。在「英雄速查 → 我想玩」预览并收藏，选人时可以临时改。比如阿狸可选 AP 灼烧或 AP 爆发。局内会结合实际发牌、已有装备和联动给建议。商店装备页写入默认关闭，详见[使用指南](USAGE_GUIDE.md)。
+> - **看同一套装备配什么海克斯**。在「英雄速查 → 本机记录」查看同英雄、同三件核心装的实际战绩，分开看持有和未持有一张卡的两组。小样本只显示胜场和场数，数据充分时才小幅调整推荐。支持导入亲友的对局拼图。
 > - **融合 HexBuddy 实用增强**：新增 **14 词条属性铁砧专项推荐**（含敌方硬控韧性加权 & 暴击 ≥90% 溢出避坑）与 **国服商店拼音首字母速搜码**（如 `莫雷洛秘典 · mllmd`）。
 > - **GitHub Actions 一键出 Windows 绿色便携包**：进入仓库 `Actions` → `Build Windows Portable (Personal Edition)` 下载最新 `HexHelper-win64-portable-*.zip`，解压双击 `HexHelper.exe` 即可（游戏需设**无边框模式**）。
 

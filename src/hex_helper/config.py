@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from hex_helper.data.locale_pack import CLIENT_LOCALES, normalize_client_locale
+from hex_helper.data.playstyles import PLAYSTYLES
 from hex_helper.edition import DEFAULT_CLOUD_API_BASE, is_commercial_edition
 
 
@@ -307,6 +308,8 @@ class AppConfig:
     auto_accept_enabled: bool = False
     auto_accept_delay_s: int = 2
     shop_sets_enabled: bool = False
+    # Only explicit favourites persist. Champ-select and in-game changes stay in the match.
+    hero_playstyles: dict[str, str] = field(default_factory=dict)
     bench_snipe_enabled: bool = False
     clean_overlay_mode: bool = True
     picker_recognition_enabled: bool = True
@@ -500,6 +503,13 @@ class AppConfig:
         cfg.combo_overlay_enabled = bool(cfg.combo_overlay_enabled)
         cfg.auto_accept_enabled = raw.get("auto_accept_enabled") is True
         cfg.shop_sets_enabled = raw.get("shop_sets_enabled") is True
+        favourites = raw.get("hero_playstyles")
+        if isinstance(favourites, dict):
+            cfg.hero_playstyles = {
+                hid: profile for hid, profile in favourites.items()
+                if isinstance(hid, str) and re.fullmatch(r"[1-9][0-9]{0,5}", hid)
+                and isinstance(profile, str) and profile in PLAYSTYLES
+            }
         cfg.bench_snipe_enabled = raw.get("bench_snipe_enabled") is True
         delay = raw.get("auto_accept_delay_s")
         cfg.auto_accept_delay_s = max(0, min(8, delay)) if type(delay) is int else 2

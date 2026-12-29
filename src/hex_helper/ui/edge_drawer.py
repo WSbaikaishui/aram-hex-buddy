@@ -3913,7 +3913,7 @@ class EdgeBuildDrawer(QWidget):
         *,
         is_manual: bool = False,
     ) -> None:
-        """Render compact multi-archetype switcher pills inside roadmap_card when >= 2 templates exist."""
+        """Keep the unlock action available even if the selected profile is the only option."""
         norm_opts: list[tuple[str, str]] = []
         seen_prof: set[str] = set()
         for entry in options or ():
@@ -3923,7 +3923,7 @@ class EdgeBuildDrawer(QWidget):
             elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
                 raw_p, raw_l = entry[0], entry[1]
             else:
-                raw_p = getattr(entry, "profile", "")
+                raw_p = getattr(entry, "choice_id", "") or getattr(entry, "profile", "")
                 raw_l = getattr(entry, "label", "") or raw_p
             p = str(raw_p or "").strip().upper()
             lbl = str(raw_l or p).strip()
@@ -3940,7 +3940,8 @@ class EdgeBuildDrawer(QWidget):
             self._schedule_post_layout_height_sync()
 
     def _rebuild_archetype_pills(self, *, force: bool = False) -> None:
-        if len(self._archetype_options) < 2 or self._is_full_locked:
+        if (not self._archetype_options or self._is_full_locked
+                or (len(self._archetype_options) == 1 and not self._archetype_is_manual)):
             self._last_archetype_sig = None
             for btn in self._archetype_btns:
                 self.archetype_bar_lay.removeWidget(btn)
@@ -3984,7 +3985,8 @@ class EdgeBuildDrawer(QWidget):
         # Insert before trailing stretch item (index 1+)
         for prof, label in self._archetype_options:
             is_active = prof == self._archetype_active_profile
-            text = f"◆ {label}" if (is_active and self._archetype_is_manual) else label
+            short_label = label.split("(")[0]
+            text = f"◆ {short_label}" if (is_active and self._archetype_is_manual) else short_label
             btn = QPushButton(text)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3992,9 +3994,9 @@ class EdgeBuildDrawer(QWidget):
             btn.setProperty("archetype_profile", prof)
             btn.setStyleSheet(active_qss if is_active else idle_qss)
             btn.setToolTip(
-                "已手动锁定当前流派（点击可恢复自动切换）"
+                f"已锁定【{label}】的海克斯与出装，再点一次恢复自动"
                 if (is_active and self._archetype_is_manual)
-                else f"点击切换为【{label}】出装路线与参谋推荐"
+                else f"本局按【{label}】推荐海克斯、出装和参谋建议"
             )
             btn.clicked.connect(lambda _checked=False, p=prof: self._handle_archetype_click(p))
             insert_idx = max(1, self.archetype_bar_lay.count() - 1)

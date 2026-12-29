@@ -5,7 +5,7 @@ Completely independent from Bayesian win-rate tier scoring (scoring/tier.py).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
 
 from hex_helper.data.augment_combos import (
@@ -13,6 +13,10 @@ from hex_helper.data.augment_combos import (
     AugmentComboDatabase,
     AugmentComboRule,
     get_augment_combo_db,
+)
+from hex_helper.data.playstyle_stats import CardComparison
+from hex_helper.data.playstyles import (
+    BONUS_EVENT_CHOICE_IDS, NON_AUGMENT_CHOICE_IDS, PLAYSTYLES, STAT_ANVIL_IDS, base_profile,
 )
 from hex_helper.data.provider import AugmentInfo
 from hex_helper.data.special_builds import SpecialAugmentBuild, get_special_augment_db
@@ -35,9 +39,11 @@ from hex_helper.scoring.matchup_optimizer import (
     _owned_component_credit,
     _owned_unstacked_tear_base_ids,
     analyze_inventory_slots,
+    get_hero_build_templates,
     infer_unified_hero_profile,
+    selected_template,
 )
-from hex_helper.scoring.tier import score_hero_augment
+from hex_helper.scoring.tier import UnifiedAugmentDecision, rank_picker_cards, score_hero_augment
 
 AXIS_LABELS: dict[str, str] = {
     "AP_SPELL": "法术技能",
@@ -553,6 +559,9 @@ class MatchBuildProfile:
     penalized_labels: tuple[str, ...]
     evidence: tuple[str, ...]
     profile_committed: bool = True
+    preferred_axes: tuple[str, ...] = ()
+    required_augment_id: str = ""
+    preferred_core: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -611,6 +620,7 @@ class PickerCardComboAdvice:
     reason: str
     combo_name: str
     gamble: bool
+    local_comparison: CardComparison | None = None
 
 
 @dataclass(frozen=True)
@@ -989,13 +999,28 @@ def infer_augment_axes(
     return tuple(found)
 
 
-_PREF_PROFILE_LABELS: dict[str, str] = {
-    "AP": "AP法强",
-    "AD": "物理AD",
-    "TANK": "重装坦",
-    "SUPPORT": "软辅",
-    "HYBRID": "双修",
+_DISTINCT_MECHANICS = (frozenset(("CRIT_ATTACK", "AUTO_ONHIT")), frozenset(("CRIT_SPELL", "BURN_DOT")))
+# Broad combo tags also include indirect partners (e.g. Giant Slayer for marksmen).
+# Only direct enablers should take the featured spot in a pre-game wishlist.
+_PLAYSTYLE_FEATURED = {
+    "CRIT_ATTACK": frozenset({"1047", "1077", "1080", "1328", "1336"}),
+    "AUTO_ONHIT": frozenset({"1022", "1029", "1051", "1079", "1081", "1225", "2005", "2010"}),
+    "BURN_DOT": frozenset({"1045", "1046", "1092", "1308", "1415"}),
+    "CRIT_SPELL": frozenset({"1048", "3123"}),
 }
+
+
+def _fits_opening(profile: MatchBuildProfile, axes: Sequence[str]) -> bool:
+    """A hybrid combo tagged AP can still have a tank-only opener. Check the card itself."""
+    if not profile.preferred_axes:
+        return True
+    # An AD tag alone does not make an on-hit opener a crit recommendation.
+    for pair in _DISTINCT_MECHANICS:
+        focus = pair.intersection(profile.preferred_axes)
+        if focus and pair.intersection(axes) and not focus.intersection(axes):
+            return False
+    main_axes = {"AP_SPELL", "AD_ATTACK", "TANK_HP", "SHIELD_HEAL"}
+    return not main_axes.intersection(axes) or bool(set(profile.preferred_axes).intersection(axes))
 
 
 def infer_match_build_profile(
@@ -1014,8 +1039,8 @@ def infer_match_build_profile(
     owned_set = set(owned_ids)
     hid = str(hero_id).strip() if hero_id else ""
     has_hybrid_bridge = bool(owned_set & _HYBRID_BRIDGE_AUGMENT_IDS)
-    pref_prof = str(preferred_profile or "").strip().upper()
-    has_manual_pref = pref_prof in ("AP", "AD", "TANK", "SUPPORT", "HYBRID")
+    pref_prof = base_profile(preferred_profile)
+    has_manual_pref = bool(pref_prof)
     stats_dict: dict[str, Any] | None = (
         my_stats
         if isinstance(my_stats, dict)
@@ -1032,13 +1057,29 @@ def infer_match_build_profile(
     }
     anti_votes: dict[str, float] = {}
     evidence: list[str] = []
+    style = PLAYSTYLES.get((preferred_profile or "").strip().upper())
+    preferred_axes = style.axes if style else ()
+    preferred_label = style.label if style else ""
+    required_augment_id = ""
+    preferred_core: tuple[str, ...] = ()
     if has_manual_pref:
+        if hid and store is not None and isinstance(getattr(getattr(store, "static", None), "items", None), Mapping):
+            templates = get_hero_build_templates(store, hid, data_band_mode=data_band_mode)
+            template = selected_template(templates, preferred_profile)
+            if template:
+                preferred_axes = template.focus_axes or preferred_axes
+                preferred_label = template.label
+                required_augment_id = template.required_augment_id
+                preferred_core = template.items[:3]
+        # Make a selection meaningful before the first purchase. An owned augment
+        # (2.4) is still stronger evidence than an intended mechanic (1.6).
+        axis_scores.update(dict.fromkeys(preferred_axes, 1.6))
         if pref_prof == "HYBRID":
             profile_scores["AP"] += 5.0
             profile_scores["AD"] += 5.0
         elif pref_prof in profile_scores:
             profile_scores[pref_prof] += 10.0
-        evidence.append(f"已选定 {_PREF_PROFILE_LABELS.get(pref_prof, pref_prof)} 流派")
+        evidence.append(f"已选定 {preferred_label} 流派")
 
     def _bump_axis(ax: str, weight: float) -> None:
         axis_scores[ax] = axis_scores.get(ax, 0.0) + weight
@@ -1207,8 +1248,8 @@ def infer_match_build_profile(
 
     def _penalize(ax: str) -> None:
         if ax in VALID_MECHANIC_AXES and ax not in penalized:
-            # Never penalize an axis strongly supported by owned augments/items
-            if axis_scores.get(ax, 0.0) >= 2.2:
+            # A specialised route (e.g. on-hit bruiser) overrides broad class defaults.
+            if ax in preferred_axes or axis_scores.get(ax, 0.0) >= 2.2:
                 return
             penalized.append(ax)
 
@@ -1243,12 +1284,15 @@ def infer_match_build_profile(
     penalized_labels = tuple(AXIS_LABELS[ax] for ax in penalized if ax in AXIS_LABELS)
     return MatchBuildProfile(
         primary_profile=primary_profile,
-        direction_label=direction_label,
+        direction_label=preferred_label or direction_label,
         favored_axes=favored_axes,
         penalized_axes=tuple(penalized),
         penalized_labels=penalized_labels,
         evidence=tuple(evidence[:3]),
         profile_committed=profile_committed,
+        preferred_axes=preferred_axes,
+        required_augment_id=required_augment_id,
+        preferred_core=preferred_core,
     )
 
 
@@ -1403,6 +1447,11 @@ def build_combo_plan(
             r
             for r in (db.combos_for_hero(hid) if hid else [])
             if _rule_is_eligible_for_hero(store, hid, r)
+            and (not profile.preferred_axes or _rule_matches_profile(r.profile, profile.primary_profile))
+            and (not profile.preferred_axes or all(
+                _fits_opening(profile, infer_augment_axes(store, a, hero_id=hid, data_band_mode=data_band_mode))
+                for a in r.core_augments
+            ))
         ]
         hero_rules_sorted = sorted(
             hero_rules,
@@ -1421,6 +1470,12 @@ def build_combo_plan(
         if not opening_combos and store is not None and hid:
             get_top_fn = getattr(store, "get_top_eligible_augments", None)
             top_elig = get_top_fn(hid, limit=8) if callable(get_top_fn) else []
+            if profile.preferred_axes and isinstance(store, DataStore):
+                picks = recommend_playstyle_augments(store, hid, preferred_profile, data_band_mode=data_band_mode, limit=8)
+                top_elig = [
+                    (d.base_score.augment_id, d.base_score.delta, d.base_score.percentile or 0)
+                    for d in picks
+                ] or top_elig
             for aid, delta_v, pct_v in top_elig:
                 if not _is_aug_eligible(store, hid, aid):
                     continue
@@ -1478,7 +1533,7 @@ def build_combo_plan(
         gamble: bool = False,
         hero_sig: bool = False,
     ) -> None:
-        if aid in owned_set:
+        if aid in owned_set or aid in NON_AUGMENT_CHOICE_IDS:
             return
         if (has_no_ult and _is_ult_cycle_augment(db, aid)) or (
             (has_ult_cycle or has_ult_item) and aid == NO_ULTIMATE_AUGMENT_ID
@@ -1495,6 +1550,13 @@ def build_combo_plan(
         # Skip non-core suggestions that conflict cleanly with locked profile
         if not is_core and axes and penalized_set and set(axes).issubset(penalized_set):
             return
+        preferred_hit = bool(set(axes).intersection(profile.preferred_axes))
+        if (profile.preferred_axes and not owned_set
+                and aid != profile.required_augment_id and combo_id != "comp_tactical"
+                and (not _fits_opening(profile, axes) or (
+                    not preferred_hit and (penalized_set.intersection(axes) or combo_id == "hero_bigdata")
+                ))):
+            return
         nm, rar = _aug_name_rarity(store, aid)
         emp_adj, win_delta, tier_label, heavily_demoted = _compute_empirical_calibration(
             store, hid, aid, nm, rar, data_band_mode=data_band_mode
@@ -1504,6 +1566,7 @@ def build_combo_plan(
             return
         score = (
             base_score
+            + (2.5 if preferred_hit else 0.0)
             + (3.2 if hero_sig else 0.0)
             + (1.6 if gamble else 0.0)
             + _RARITY_PRIORITY.get(rar, 0.3)
@@ -1527,6 +1590,12 @@ def build_combo_plan(
         prev = best_by_aug.get(aid)
         if prev is None or cand.priority_score > prev.priority_score:
             best_by_aug[aid] = cand
+
+    if profile.required_augment_id:
+        _consider_target(
+            profile.required_augment_id, "playstyle_anchor", "玩法核心",
+            base_score=14.0, reason=f"{profile.direction_label}需要这张海克斯", is_core=True,
+        )
 
     for _rank, rule, _prog in scored_active[:4]:
         has_anchor = (not rule.required_anchor) or (rule.required_anchor in owned_set)
@@ -1904,6 +1973,13 @@ def evaluate_picker_combos(
                 gamble=rule.gamble,
             )
 
+        if aid == profile.required_augment_id and aid not in owned_set:
+            return PickerCardComboAdvice(
+                slot_index=slot_index, augment_id=aid, name=nm, rarity=rar,
+                verdict="synergy", verdict_label="流派适配", combo_delta=9.0,
+                reason=f"玩法核心 · 需要{nm}", combo_name="", gamble=False,
+            )
+
         # 3. Check ANTI-SYNERGY CONFLICT (ignore non-combat meta axes like GAMBLE_HIGHROLL/MOBILITY_DASH!)
         penalized_hits = [ax for ax in cand_axes if ax in penalized_set]
         favored_hits = [ax for ax in cand_axes if ax in favored_set and ax not in penalized_set]
@@ -1940,7 +2016,8 @@ def evaluate_picker_combos(
             )
 
         best_gamble: tuple[float, AugmentComboRule, str] | None = None
-        if eff_round <= 3:
+        fits_style = _fits_opening(profile, cand_axes)
+        if eff_round <= 3 and (owned_set or fits_style):
             for rule in db.combos_for_augment(aid):
                 if aid not in rule.core_augments or not rule.gamble:
                     continue
@@ -2032,29 +2109,35 @@ def evaluate_picker_combos(
                 )
 
         # 5. Check same-axis positive alignment
-        if favored_hits and not penalized_hits:
+        if favored_hits and not penalized_hits and (owned_set or fits_style):
             hit_lbl = "/".join(AXIS_LABELS.get(ax, ax) for ax in favored_hits[:2])
             delta = 3.2 + min(1.5, (len(favored_hits) - 1) * 0.9)
+            direct = [ax for ax in profile.preferred_axes if ax in favored_hits and fits_style]
+            if direct:
+                # One bounded bonus, never stacked on top of a jackpot or conflict.
+                hit_lbl = AXIS_LABELS[direct[-1]]
+                delta = 7.5 if direct[-1] in ("CRIT_ATTACK", "AUTO_ONHIT", "BURN_DOT", "CRIT_SPELL") else 6.0
             return PickerCardComboAdvice(
                 slot_index=slot_index,
                 augment_id=aid,
                 name=nm,
                 rarity=rar,
                 verdict="synergy",
-                verdict_label="流派顺滑",
+                verdict_label="流派适配" if direct else "流派顺滑",
                 combo_delta=round(delta, 1),
-                reason=f"契合当前{profile.direction_label}（{hit_lbl}）",
+                reason=(f"{profile.direction_label} · {hit_lbl}" if direct else f"契合当前{profile.direction_label}（{hit_lbl}）"),
                 combo_name="",
                 gamble=False,
             )
 
         # 6. Check opening non-gamble hero signature core at 0 augments
-        if not owned_set and hid:
+        if not owned_set and hid and fits_style:
             sig_rule = next(
                 (
                     r
                     for r in db.combos_for_augment(aid)
                     if aid in r.core_augments and hid in r.hero_bonus and _rule_is_eligible_for_hero(store, hid, r)
+                    and (not profile.preferred_axes or _rule_matches_profile(r.profile, profile.primary_profile))
                 ),
                 None,
             )
@@ -2253,6 +2336,18 @@ def evaluate_picker_combos(
             elif top_chase.reroll_hint:
                 reroll_advice = f"本轮无强联动 · {top_chase.reroll_hint}"
 
+    # The local history has no reliable rank band. Keep high/blended scores untouched.
+    if (profile.preferred_core and data_band_mode == "all" and isinstance(store, DataStore)
+            and not store.active_band):
+        sample = store.get_build_sample(hid, profile.preferred_core, profile.required_augment_id)
+        if sample.total.games:
+            advices = [
+                replace(card, local_comparison=sample.compare(card.augment_id))
+                if card.augment_id in sample.cards and _is_aug_eligible(store, hid, card.augment_id)
+                else card
+                for card in advices
+            ]
+
     return PickerComboVerdict(
         profile=profile,
         cards=tuple(advices),
@@ -2260,6 +2355,79 @@ def evaluate_picker_combos(
         reroll_advice=reroll_advice,
         round_index=eff_round,
     )
+
+
+def recommend_playstyle_augments(
+    store: DataStore, hero_id: str, profile: str, *, data_band_mode: str = "all", limit: int = 10,
+) -> list[UnifiedAugmentDecision]:
+    """Preview the opening hand using hero statistics and the live picker's rules.
+
+    The public rates cover hero + card. Only separately measured local cohorts
+    can influence the ranking for a selected build, never the displayed public rates.
+    """
+    if not profile or limit <= 0:
+        return []
+    hero = store.get_hero(hero_id, band_mode=data_band_mode)
+    if hero is None:
+        return []
+    direction = infer_match_build_profile(
+        store, hero_id, (), (), preferred_profile=profile, data_band_mode=data_band_mode,
+    )
+    wanted = set(direction.preferred_axes)
+    if not wanted:
+        return []
+    focus = wanted.intersection(_PLAYSTYLE_FEATURED)
+    specialist_ids: set[str] = set()
+    offered = []
+    scored = []
+    for aid in store.get_hero_augments(hero_id):
+        if aid in NON_AUGMENT_CHOICE_IDS or not _is_aug_eligible(store, hero_id, aid):
+            continue
+        aug = store.get_augment(aid)
+        if not aug:
+            continue
+        axes = infer_augment_axes(store, aid, hero_id=hero_id, data_band_mode=data_band_mode)
+        if aid != direction.required_augment_id and (
+            not wanted.intersection(axes) or not _fits_opening(direction, axes)
+        ):
+            continue
+        stat = store.get_hero_augment_stat(hero_id, aid, band_mode=data_band_mode)
+        if not stat or stat.games < 30:
+            continue
+        score = score_hero_augment(
+            aid, aug.name, aug.rarity, hero.win_rate, stat.wins, stat.games, stat.low_sample,
+            rarity_dist=store.get_hero_rarity_distribution(hero_id, aug.rarity),
+        )
+        below_par = score.is_below_rarity_par if score.percentile is not None else score.delta < 0
+        if below_par and aid != direction.required_augment_id:
+            continue
+        if not score.low_sample and any(aid in _PLAYSTYLE_FEATURED[ax] for ax in focus.intersection(axes)):
+            specialist_ids.add(aid)
+        slot = len(offered)
+        offered.append((slot, aug))
+        scored.append((slot, score))
+    if not offered:
+        return []
+    verdict = evaluate_picker_combos(
+        store, hero_id, (), (), offered, preferred_profile=profile,
+        data_band_mode=data_band_mode, round_index=1,
+    )
+    by_slot = {c.slot_index: c for c in verdict.cards}
+    decisions, _ = rank_picker_cards(scored, combo_by_slot=by_slot, round_index=1)
+    ordered = sorted(
+        (d for d in decisions if d.shift_kind not in ("conflict", "decay")),
+        key=lambda d: (d.base_score.augment_id == direction.required_augment_id,
+                       d.final_hex_score, d.effective_delta, d.base_score.games),
+        reverse=True,
+    )
+    # A wishlist can highlight one distinctive, above-par card. Actual offers
+    # still use rank_picker_cards without pins, so a stronger alternative can win.
+    if specialist_ids and not direction.required_augment_id:
+        specialist = next((d for d in ordered if d.base_score.augment_id in specialist_ids and d.local_shift >= 0), None)
+        if specialist is not None:
+            ordered.remove(specialist)
+            ordered.insert(0, specialist)
+    return ordered[:limit]
 
 
 def export_combo_coach_context(

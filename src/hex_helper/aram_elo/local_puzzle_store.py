@@ -29,6 +29,7 @@ from hex_helper.aram_elo.protocol import (
     FlywheelMatchRecord,
     extract_flywheel_match_from_lcu,
     hash_puuid,
+    validate_flywheel_match,
 )
 from hex_helper.aram_elo.seed_crawler import (
     LcuMatchHistoryAdapter,
@@ -38,8 +39,29 @@ from hex_helper.aram_elo.seed_crawler import (
     TopEloSeedCrawler,
 )
 from hex_helper.config import get_app_data_dir
+from hex_helper.data.playstyle_stats import PlaystyleHistory
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_local_match(line: str) -> FlywheelMatchRecord | None:
+    """Reject incomplete outcomes before the legacy decoder can coerce them to losses."""
+    try:
+        raw = json.loads(line)
+        rows = raw.get("participants") or raw.get("players")
+        if not isinstance(rows, list) or len(rows) != 10:
+            return None
+        if raw.get("dataset_mode", "normal") not in ("normal", "first-prismatic"):
+            return None
+        for row in rows:
+            if not isinstance(row, dict) or row.get("won") not in (0, 1, "0", "1"):
+                return None
+            if any(not isinstance(row.get(k, []), list) for k in ("final_items", "selected_augments")):
+                return None
+        rec = FlywheelMatchRecord.from_dict(raw)
+        return rec if validate_flywheel_match(rec)[0] else None
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -126,6 +148,7 @@ class LocalEloPuzzleStore:
         # RAM-only bridge (puuid_hash -> live puuid seen in current session); NEVER written to disk.
         self._session_puuid_by_hash: dict[str, str] = {}
         self._summary = LocalPuzzleSummary()
+        self.playstyle_history = PlaystyleHistory()
         self.last_rate_limited: bool = False
         self.load()
 
@@ -302,24 +325,25 @@ class LocalEloPuzzleStore:
             return []
         out: list[FlywheelMatchRecord] = []
         seen: set[str] = set()
-        for line in self._matches_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = FlywheelMatchRecord.from_dict(json.loads(line))
-                if rec.match_key and rec.match_key not in seen:
+        with self._matches_path.open(encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                rec = _parse_local_match(line)
+                if rec and rec.match_key not in seen:
                     seen.add(rec.match_key)
                     out.append(rec)
-            except Exception:
-                continue
         return out
+
+    def load_playstyle_history(self) -> None:
+        """Build off the GUI thread. Readers see the previous snapshot until the swap."""
+        with self._lock:
+            self.playstyle_history = PlaystyleHistory.from_matches(self._load_matches_unlocked())
 
     def record_lcu_game_detail(
         self,
         detail: Mapping[str, Any],
         *,
         allow_non_mayhem: bool = False,
+        dataset_mode: str = "normal",
     ) -> tuple[bool, LocalPuzzleSummary]:
         """Passively record one already-fetched LCU 10-player match detail (0 extra HTTP calls!)."""
         if not isinstance(detail, Mapping):
@@ -345,6 +369,7 @@ class LocalEloPuzzleStore:
         rec, _reason = extract_flywheel_match_from_lcu(
             dict(detail),
             salt=DEFAULT_PUUID_HASH_SALT,
+            dataset_mode=dataset_mode,
         )
         if rec is None:
             return False, self.summary()
@@ -369,6 +394,7 @@ class LocalEloPuzzleStore:
         """Re-solve Bradley-Terry Elo and rebuild co-play Relationship Graph across local matches."""
         with self._lock:
             matches = self._load_matches_unlocked()
+            self.playstyle_history = PlaystyleHistory.from_matches(matches)
             if not matches:
                 self._lookup = {}
                 self._relations = {}
@@ -454,17 +480,12 @@ class LocalEloPuzzleStore:
             existing = self._load_matches_unlocked()
             seen_keys = {m.match_key for m in existing if m.match_key}
             added: list[FlywheelMatchRecord] = []
-            for line in src.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = FlywheelMatchRecord.from_dict(json.loads(line))
-                except Exception:
-                    continue
-                if rec.match_key and rec.match_key not in seen_keys:
-                    seen_keys.add(rec.match_key)
-                    added.append(rec)
+            with src.open(encoding="utf-8-sig", errors="replace") as fh:
+                for line in fh:
+                    rec = _parse_local_match(line)
+                    if rec and rec.match_key not in seen_keys:
+                        seen_keys.add(rec.match_key)
+                        added.append(rec)
 
             if added:
                 self._dir.mkdir(parents=True, exist_ok=True)

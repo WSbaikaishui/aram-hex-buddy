@@ -41,7 +41,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m pytest tests/test_external_rating_panel.py tests/test_companion_features.py tests/test_personal_update.py tests/test_personal_edition_enhancements.py tests/test_gemini_coach.py tests/test_coach_payload_and_cloud_evolution.py tests/test_v158_legacy_telemetry_notice.py tests/test_config.py tests/test_v156_p2_drawer_and_overlay.py tests/test_v156_p2_scoring_engine.py tests/test_v156_p2_vision.py tests/test_v158_high_band_split_ui.py tests/test_uninstall_safety.py -q
+          python -m pytest tests/test_external_rating_panel.py tests/test_companion_features.py tests/test_personal_update.py tests/test_personal_edition_enhancements.py tests/test_gemini_coach.py tests/test_coach_payload_and_cloud_evolution.py tests/test_v158_legacy_telemetry_notice.py tests/test_config.py tests/test_v156_p2_drawer_and_overlay.py tests/test_v156_p2_scoring_engine.py tests/test_v156_p2_vision.py tests/test_v158_high_band_split_ui.py tests/test_uninstall_safety.py tests/test_multi_archetype_templates.py tests/test_augment_combo_ui.py tests/test_unified_augment_score.py tests/test_playstyle_stats.py -q
 
       - name: Hydrate latest aramhex-data (16.24+) into seed cache
         run: |

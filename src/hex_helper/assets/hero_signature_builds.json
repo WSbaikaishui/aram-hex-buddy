@@ -2846,6 +2846,7 @@
         {
           "profile": "TANK",
           "label": "死环狂徒激光流(需死亡之环)",
+          "required_augment_id": "1015",
           "items": [
             "3065",
             "8010",

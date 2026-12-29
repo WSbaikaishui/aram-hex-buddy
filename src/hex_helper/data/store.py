@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from hex_helper.data.playstyle_stats import BuildSample, PlaystyleHistory
 from hex_helper.data.provider import (
     AugmentInfo,
     CoreBuild,
@@ -311,6 +313,7 @@ class _ModeSnapshot:
     active_band: str
     heroes: dict[str, HeroStat]
     augments: dict[str, AugmentInfo]
+    history_catalog: frozenset[str]
     hero_augments: dict[str, dict[str, HeroAugmentStat]]
     hero_spells: dict[str, list[SpellComboStat]]
     core_builds: dict[str, list[CoreBuild]]
@@ -341,6 +344,7 @@ class DataStore:
     def __init__(self, static_assets: StaticAssetsManager) -> None:
         self._lock = threading.RLock()
         self.static = static_assets
+        self.playstyle_history = PlaystyleHistory()
         self.descriptor: DatasetDescriptor | None = None
         self.active_band: str = ""
         self.dataset_dir: Path | None = None
@@ -393,6 +397,22 @@ class DataStore:
         norm = normalize_client_locale(locale)
         with self._lock:
             self._client_locale = norm
+
+    @property
+    def local_match_count(self) -> int:
+        with self._lock:
+            patch = self.descriptor.patch if self.descriptor else ""
+            return self.playstyle_history.match_count(patch, self._active_mode)
+
+    def get_build_sample(
+        self, hero_id: str, items: tuple[str, ...], required_augment_id: str = "",
+    ) -> BuildSample:
+        with self._lock:
+            patch = self.descriptor.patch if self.descriptor else ""
+            mode, history = self._active_mode, self.playstyle_history
+            snapshot = self._mode_snapshots.get(mode)
+            catalog = snapshot.history_catalog if snapshot else frozenset(self._augments)
+        return history.lookup(patch, mode, hero_id, items, required_augment_id, catalog=catalog)
 
     @property
     def is_loaded(self) -> bool:
@@ -542,6 +562,10 @@ class DataStore:
 
         heroes_raw = _read_json_safe((band_dir / "heroes.json") if use_band else (base / "heroes.json"))
         augs_raw = _read_json_safe(base / "augments.json")
+        excluded = _read_json_safe(base / "meta.json").get("excluded_augments")
+        history_catalog = frozenset(augs_raw)
+        if isinstance(excluded, (dict, list)):
+            history_catalog = history_catalog.difference(str(aid) for aid in excluded)
         ha_raw = _read_json_safe(
             (band_dir / "hero_augments.json") if use_band else (base / "hero_augments.json")
         )
@@ -719,6 +743,7 @@ class DataStore:
             active_band=band if use_band else "",
             heroes=heroes,
             augments=augments,
+            history_catalog=history_catalog,
             hero_augments=hero_augments,
             hero_spells=hero_spells,
             core_builds=core_builds,
@@ -810,16 +835,21 @@ class DataStore:
 
         with self._lock:
             base_desc = self.descriptor
-        patch = base_desc.patch if base_desc is not None else target.parent.name
+        # A cached event mode may be from a different patch than the normal dataset.
+        meta = _read_json_safe(target / "meta.json")
+        patch = next((p for p in (str(meta.get("patch", "")), target.parent.name)
+                      if re.fullmatch(r"[0-9]+[.][0-9]+", p)), base_desc.patch if base_desc else target.parent.name)
+        matches = meta.get("matches")
+        valid = matches.get("valid", 0) if isinstance(matches, dict) else 0
         alt_desc = DatasetDescriptor(
             patch=patch,
             mode=clean_mode,
             mode_label="首次必棱彩" if clean_mode == "first-prismatic" else "常规",
             path=f"patches/{patch}/{clean_mode}",
-            snapshot_at=base_desc.snapshot_at if base_desc is not None else "",
+            snapshot_at=str(meta.get("snapshot_at") or ""),
             bands=bool((target / "bands").is_dir()),
-            seq=base_desc.seq if base_desc is not None else 0,
-            valid_matches=base_desc.valid_matches if base_desc is not None else 0,
+            seq=base_desc.seq if base_desc and base_desc.patch == patch else 0,
+            valid_matches=valid if isinstance(valid, int) else 0,
         )
         alt_snap = self._build_snapshot(alt_desc, target, band, clean_mode, refresh_static=False)
         with self._lock:

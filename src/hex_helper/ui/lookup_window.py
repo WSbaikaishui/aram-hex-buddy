@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -70,14 +71,18 @@ from hex_helper.data.locale_pack import (
     normalize_client_locale,
     t2s_normalize,
 )
+from hex_helper.data.playstyle_stats import EMPTY_SAMPLE
 from hex_helper.data.provider import DatasetDescriptor
 from hex_helper.data.special_builds import SpecialAugmentBuild, get_special_augment_db
 from hex_helper.data.store import DataStore
+from hex_helper.game.companion_actions import shop_routes
 from hex_helper.edition import APP_VERSION, is_commercial_edition
 from hex_helper.game.lobby_scout import LobbyScoutSnapshot, PlayerScoutCard
 from hex_helper.game.lol_locator import clear_locator_cache, detect_primary_lol_install, validate_lol_install_dir
 from hex_helper.setup.preflight import check_locale_ocr_readiness, trigger_install_ocr_pack
 from hex_helper.scoring.build_synergy import normalize_item_id
+from hex_helper.scoring.augment_combo import recommend_playstyle_augments
+from hex_helper.scoring.matchup_optimizer import get_hero_build_templates, selected_template
 from hex_helper.scoring.destiny import rank_destiny_items
 from hex_helper.scoring.tier import score_hero_augment, score_hero_tier
 from hex_helper.ui.account_dialogs import (
@@ -88,6 +93,7 @@ from hex_helper.ui.account_dialogs import (
     resolve_community_qq_group,
 )
 from hex_helper.ui.data_band_status import resolve_lookup_band_hint
+from hex_helper.ui.playstyle import build_history_panel, comparison_tip, playstyle_buttons
 from hex_helper.ui.external_rating_panel import EmbeddedRatingPanel
 from hex_helper.ui.legacy_telemetry_notice import (
     LEGACY_TELEMETRY_NOTICE_ID,
@@ -370,6 +376,7 @@ class LookupWindow(QWidget):
         on_settings_changed: Callable[[dict[str, Any]], None] | None = None,
         on_ack_telemetry_notice: Callable[[], None] | None = None,
         on_opt_out_telemetry: Callable[[], None] | None = None,
+        on_favourite_playstyle: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__()
         init_hextech_fonts()
@@ -377,6 +384,9 @@ class LookupWindow(QWidget):
         self._commercial = is_commercial_edition()
         self._devlab_active = bool(devlab_active and not self._commercial)
         self._on_save_settings = on_save_settings
+        self._on_favourite_playstyle = on_favourite_playstyle
+        self._preview_profile: str = ""
+        self._history_expanded = False
         self._on_sync_now = on_sync_now
         self._on_refresh_assets = on_refresh_assets
         self._on_open_calibration = on_open_calibration
@@ -1038,6 +1048,23 @@ class LookupWindow(QWidget):
         self.hero_list.currentItemChanged.connect(self._on_hero_selected)
         attach_hextech_shadow(self.hero_list, blur_radius=16.0, y_offset=4.0)
         left_col.addWidget(self.search_edit)
+        self.local_builds_combo = QComboBox()
+        self.local_builds_combo.setObjectName("local_builds_combo")
+        self.local_builds_combo.setFixedSize(242, 30)
+        self.local_builds_combo.setMaxVisibleItems(12)
+        # Native menu popups can ignore both the dark palette and the row limit.
+        self.local_builds_combo.setStyleSheet("QComboBox { combobox-popup: 0; }")
+        self.local_builds_combo.setView(QListView())
+        self.local_builds_combo.view().setStyleSheet(
+            "QListView {border:1px solid #36536C; background:#122337; color:#EDF4FA; padding:3px;}"
+            "QListView::item {border:none; background:#122337; color:#CEDDEB; min-height:27px; padding-left:8px;}"
+            "QListView::item:selected, QListView::item:hover {background:#17494C; color:#B3FFF0;}"
+        )
+        self.local_builds_combo.setToolTip("跳到本版本已有本机样本的玩法，按场次排序。不会更改常用玩法。"
+                                          "\n赛后自动积累，也可以在「十人隐藏分」导入亲友的对局拼图。")
+        self.local_builds_combo.activated.connect(self._jump_to_local_build)
+        self.local_builds_combo.hide()
+        left_col.addWidget(self.local_builds_combo)
         left_col.addWidget(self.hero_list, 1)
         lay.addLayout(left_col)
 
@@ -1053,7 +1080,7 @@ class LookupWindow(QWidget):
         self.detail_scroll.setWidget(self.detail_container)
         lay.addWidget(self.detail_scroll, 1)
 
-        placeholder = QLabel("请在左侧选择一名英雄查看海克斯梯度与核心三件套")
+        placeholder = QLabel("选一名英雄，看看不同玩法适合哪些海克斯和装备")
         placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         placeholder.setFont(display_font(12, bold=False, letter_spacing=0.6))
         placeholder.setStyleSheet("color: #64748B; padding: 60px;")
@@ -2945,9 +2972,9 @@ class LookupWindow(QWidget):
             ready_row.addWidget(self.accept_delay)
             ready_row.addStretch()
             common.addLayout(ready_row, 3, 0)
-            self.shop_chk = QCheckBox("选人时生成多套英雄装备预设")
+            self.shop_chk = QCheckBox("选人时按流派生成商店装备页")
             self.shop_chk.setChecked(self._cfg.shop_sets_enabled)
-            self.shop_chk.setToolTip("仅海克斯大乱斗。自动生成推荐、稳健备选和另一套高胜率预设，写入英雄 Recommended 目录。关闭后保留已生成方案。")
+            self.shop_chk.setToolTip("仅海克斯大乱斗。优先写入本局玩法或英雄速查里的常用玩法，最多三页。保留自建装备页，关闭后保留已生成的方案。")
             common.addWidget(self.shop_chk, 3, 1)
             self.bench_snipe_chk = QCheckBox("选人备战席预约抢英雄（等保护期结束自动换）")
             self.bench_snipe_chk.setChecked(bool(getattr(self._cfg, "bench_snipe_enabled", False)))
@@ -3215,14 +3242,14 @@ class LookupWindow(QWidget):
         self.scout_import_btn = QPushButton("导入拼图")
         self.scout_import_btn.setFixedHeight(24)
         self.scout_import_btn.setStyleSheet(_pz_btn_qss)
-        self.scout_import_btn.setToolTip("导入群友导出的 .jsonl 零隐私对局拼图，自动去重合并并重算本地 Elo")
+        self.scout_import_btn.setToolTip("导入亲友的 .jsonl 拼图，按对局去重，更新本机同套统计和本地 Elo。请只使用可信文件。")
         self.scout_import_btn.clicked.connect(self._handle_import_puzzle_clicked)
         pbl.addWidget(self.scout_import_btn)
 
         self.scout_export_btn = QPushButton("导出分享")
         self.scout_export_btn.setFixedHeight(24)
         self.scout_export_btn.setStyleSheet(_pz_btn_qss)
-        self.scout_export_btn.setToolTip("导出零隐私对局拼图（仅含脱敏哈希与胜负，不含任何 ID/昵称），发群友合并")
+        self.scout_export_btn.setToolTip("手动导出本机对局拼图。含对局编号、时间、玩家哈希、英雄、装备、海克斯和战绩。请只分享给可信亲友。")
         self.scout_export_btn.clicked.connect(self._handle_export_puzzle_clicked)
         pbl.addWidget(self.scout_export_btn)
 
@@ -3362,7 +3389,7 @@ class LookupWindow(QWidget):
             return
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "导入群友零隐私拼图文件",
+            "导入可信亲友的对局拼图",
             "",
             "JSONL 拼图文件 (*.jsonl);;所有文件 (*.*)",
         )
@@ -3374,7 +3401,7 @@ class LookupWindow(QWidget):
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "导出零隐私拼图文件分享给群友",
+            "导出对局拼图（含玩家哈希和战绩）",
             "hex_elo_puzzle.jsonl",
             "JSONL 拼图文件 (*.jsonl);;所有文件 (*.*)",
         )
@@ -4388,6 +4415,7 @@ class LookupWindow(QWidget):
                 f"{disp} · {mode}{band}  |  {len(store.all_heroes())} 英雄 · {len(store.all_augments())} 海克斯"
             )
             self.version_lbl.setText(f"v{APP_VERSION} · {short_ver}")
+        self._populate_local_builds()
         self._filter_heroes(self.search_edit.text())
         if self._selected_hero_id:
             self._render_hero_detail(self._selected_hero_id)
@@ -4399,6 +4427,50 @@ class LookupWindow(QWidget):
 
     def update_diagnostics(self, lines: list[str]) -> None:
         self.diag_text.setPlainText("\n".join(lines))
+
+    def _populate_local_builds(self) -> None:
+        combo = self.local_builds_combo
+        combo.clear()
+        if self._store is None or not getattr(self._store, "local_match_count", 0):
+            combo.hide()
+            return
+        routes = []
+        for hero in self._store.all_heroes():
+            hid = hero.hero_id
+            for t in get_hero_build_templates(self._store, hid, data_band_mode=self._cfg.data_band_mode):
+                n = self._store.get_build_sample(hid, t.items, t.required_augment_id).total.games
+                if n:
+                    name = self._store.display_hero_name(hid, hero.name)
+                    routes.append((-n, name, t.label.split("(")[0], hid, t.choice_id))
+        for neg_n, name, label, hid, choice in sorted(routes):
+            combo.addItem(f"{name} · {label}  {-neg_n:,} 场", (hid, choice))
+        combo.setPlaceholderText(f"本机记录 {self._store.local_match_count:,} 局 · 查看 {len(routes)} 套")
+        combo.setCurrentIndex(-1)
+        combo.setVisible(bool(routes))
+
+    def refresh_playstyle_history(self) -> None:
+        self._populate_local_builds()
+        if self._store is not None and self._selected_hero_id:
+            self._render_hero_detail(self._selected_hero_id)
+
+    def _jump_to_local_build(self, index: int) -> None:
+        target = self.local_builds_combo.itemData(index)
+        if not target:
+            return
+        hid, choice = target
+        self.search_edit.clear()
+        for row in range(self.hero_list.count()):
+            if str(self.hero_list.item(row).data(Qt.ItemDataRole.UserRole)) == hid:
+                # Prime the preview before currentItemChanged renders the new hero.
+                self._selected_hero_id = hid
+                self._history_expanded = True
+                self._preview_profile = choice
+                if self.hero_list.currentRow() == row:
+                    self._render_hero_detail(hid)
+                else:
+                    self.hero_list.setCurrentRow(row)
+                break
+        self.local_builds_combo.setCurrentIndex(-1)
 
     def _filter_heroes(self, query: str) -> None:
         self.hero_list.clear()
@@ -4451,6 +4523,9 @@ class LookupWindow(QWidget):
         if cur is None or self._store is None:
             return
         hid = str(cur.data(Qt.ItemDataRole.UserRole))
+        if self._selected_hero_id != hid:
+            self._history_expanded = False
+            self._preview_profile = self._cfg.hero_playstyles.get(hid, "")
         self._selected_hero_id = hid
         self._render_hero_detail(hid)
 
@@ -4471,10 +4546,22 @@ class LookupWindow(QWidget):
 
             threading.Thread(target=fetch_icon, daemon=True).start()
 
+    def _show_playstyle(self, hid: str, profile: str) -> None:
+        if hid == self._selected_hero_id:
+            self._preview_profile = profile
+            self._render_hero_detail(hid)
+
+    def _favourite_playstyle(self, hid: str, profile: str) -> None:
+        if hid != self._selected_hero_id or self._on_favourite_playstyle is None:
+            return
+        self._on_favourite_playstyle(hid, profile)
+        self._render_hero_detail(hid)
+
     def _render_hero_detail(self, hid: str) -> None:
         if self._store is None:
             return
-        hero = self._store.get_hero(hid)
+        band = self._cfg.data_band_mode
+        hero = self._store.get_hero(hid, band_mode=band)
         if hero is None:
             return
 
@@ -4570,12 +4657,55 @@ class LookupWindow(QWidget):
 
         self.detail_lay.addWidget(banner)
 
+        templates = get_hero_build_templates(self._store, hid, data_band_mode=band)
+        chosen = selected_template(templates, self._preview_profile)
+        profile = chosen.choice_id if chosen else ""
+        if templates:
+            style_row = QHBoxLayout()
+            style_row.addWidget(playstyle_buttons(
+                self._store, templates, profile, lambda p: self._show_playstyle(hid, p),
+                hero_id=hid,
+            ), 1)
+            favourite = self._cfg.hero_playstyles.get(hid, "")
+            if self._on_favourite_playstyle and (profile or favourite):
+                clear = not profile or profile == favourite
+                save_btn = QPushButton("★ 取消常用" if clear else "☆ 设为常用")
+                save_btn.setObjectName("favourite_playstyle")
+                save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                save_btn.setFixedHeight(27)
+                save_btn.setToolTip("只记住这个英雄的玩法。选人时可临时改动，已开始的对局不受影响。")
+                save_btn.setStyleSheet(
+                    "QPushButton {color:#E7CC91; border:none; background:transparent; font-size:12px;}"
+                    "QPushButton:hover {color:#FFF1C9;}"
+                )
+                save_btn.clicked.connect(lambda _=False: self._favourite_playstyle(hid, "" if clear else profile))
+                style_row.addWidget(save_btn)
+            self.detail_lay.addLayout(style_row)
+        sample = EMPTY_SAMPLE
+        if chosen:
+            core_text = "  →  ".join(self._store.display_item_name(i) for i in chosen.items)
+            info = (f"核心出装胜率 {chosen.win_rate:.1%} · {chosen.games:,} 场"
+                    if chosen.games and chosen.win_rate is not None else "玩法预设 · 无独立胜率")
+            core_line = QLabel(f"{core_text}    {info}")
+            core_line.setObjectName("playstyle_core")
+            core_line.setWordWrap(True)
+            core_line.setStyleSheet("color:#C4D2E4; font-size:12px;")
+            self.detail_lay.addWidget(core_line)
+            sample = self._store.get_build_sample(hid, chosen.items, chosen.required_augment_id)
+            self.detail_lay.addWidget(build_history_panel(
+                self._store, sample, expanded=self._history_expanded, required_id=chosen.required_augment_id,
+                all_ranks=band == "all" and not self._store.active_band,
+                on_expand=lambda opened: setattr(self, "_history_expanded", opened),
+            ))
+
         # 2. Top 10 Augments 2-Column Tactile Hextech Grid
         scored = []
         for aid, st in self._store.get_hero_augments(hid).items():
             aug = self._store.get_augment(aid)
             if not aug:
                 continue
+            if band != "all":
+                st = self._store.get_hero_augment_stat(hid, aid, band_mode=band) or st
             rdist = self._store.get_hero_rarity_distribution(hid, aug.rarity)
             scored.append(
                 score_hero_augment(
@@ -4591,7 +4721,17 @@ class LookupWindow(QWidget):
             )
         scored.sort(key=lambda s: s.delta, reverse=True)
 
-        aug_hdr = QLabel("最强海克斯 TOP 10（贝叶斯防噪排序）")
+        preview = recommend_playstyle_augments(self._store, hid, profile, data_band_mode=band) if profile else []
+        matches = {d.base_score.augment_id: d for d in preview}
+        if preview:
+            heading = f"{chosen.label} · 适配海克斯   /   胜率按英雄统计"
+        elif chosen:
+            heading = "适配样本不足 · 先看英雄综合推荐"
+        else:
+            heading = "英雄综合推荐 · 海克斯 TOP 10"
+        aug_hdr = QLabel(heading)
+        aug_hdr.setObjectName("playstyle_heading")
+        aug_hdr.setWordWrap(True)
         aug_hdr.setFont(display_font(11, bold=True, letter_spacing=0.6))
         aug_hdr.setStyleSheet("color: #CBD5E1; padding-top: 4px;")
         self.detail_lay.addWidget(aug_hdr)
@@ -4604,7 +4744,8 @@ class LookupWindow(QWidget):
         grid.setSpacing(8)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
-        for idx, s in enumerate(scored[:10]):
+        display_scores = [d.base_score for d in preview] if preview else scored[:10]
+        for idx, s in enumerate(display_scores):
             r_color, r_label = RARITY_COLORS.get(s.rarity, ("#785A28", ""))
             card = HextechInteractiveCard(r_color)
             card.setMinimumWidth(0)
@@ -4628,7 +4769,23 @@ class LookupWindow(QWidget):
             nm.setStyleSheet("border: none; background: transparent; color: #F0E6D2;")
             if aug_disp != s.name:
                 nm.setToolTip(f"{aug_disp}（国服：{s.name}）")
+            match = matches.get(s.augment_id)
             meta = QLabel(f"{r_label} · {s.sample_label}")
+            if match:
+                match_reason = match.shift_reason or "与所选玩法的机制契合"
+                tooltip = f"{match_reason}\n上方胜率按{hero_disp}的所有玩法统计"
+                if s.augment_id in sample.cards:
+                    tooltip += "\n" + comparison_tip(sample.compare(s.augment_id))
+                if match.local_shift:
+                    tooltip += f"\n本机同套评分修正 {match.local_shift:+.1f} 分"
+                meta.setToolTip(tooltip)
+                card.setToolTip(tooltip)
+                if match_reason.startswith("玩法核心"):
+                    meta.setText(f"玩法核心 · {s.sample_label}")
+                elif idx == 0:
+                    meta.setText(f"优先看 · {r_label} · {s.sample_label}")
+                if match.local_shift:
+                    meta.setText(f"同套 {match.local_shift:+.1f} 分 · {s.sample_label}")
             meta.setMinimumWidth(0)
             meta.setStyleSheet("border: none; background: transparent; color: #A09B8C; font-size: 10px;")
             mid.addWidget(nm)
@@ -4639,7 +4796,8 @@ class LookupWindow(QWidget):
             dl = QLabel(f"{s.delta * 100:+.2f}%")
             dl.setAlignment(Qt.AlignmentFlag.AlignRight)
             dl.setFont(display_font(10, bold=True, letter_spacing=0.4))
-            dl.setStyleSheet("border: none; background: transparent; color: #0AC8B9;")
+            delta_color = "#0AC8B9" if s.delta >= 0 else "#E49F91"
+            dl.setStyleSheet(f"border: none; background: transparent; color: {delta_color};")
             wl = QLabel(f"胜率 {s.raw_win_rate * 100:.1f}%")
             wl.setAlignment(Qt.AlignmentFlag.AlignRight)
             wl.setStyleSheet("border: none; background: transparent; color: #F0E6D2; font-size: 10px;")
@@ -4653,7 +4811,7 @@ class LookupWindow(QWidget):
         self.detail_lay.addWidget(grid_wrap)
 
         # 3. Destiny's Weapon Showcase
-        destiny = rank_destiny_items(self._store, hid, limit=4)
+        destiny = rank_destiny_items(self._store, hid, limit=4, profile=chosen.profile if chosen else "")
         if destiny:
             d_card = HextechInteractiveCard("#C89B3C")
             d_card.setMinimumWidth(0)
@@ -4683,9 +4841,9 @@ class LookupWindow(QWidget):
             self.detail_lay.addWidget(d_card)
 
         # 4. Ordered Core 3-Item Builds Top 3
-        builds = self._store.get_core_builds(hid)[:3]
+        builds = shop_routes(self._store, hid, band, profile)
         sig = get_hero_signature_db().get(hid, hero.name)
-        if sig is not None:
+        if sig is not None and not profile:
             sig_names = " › ".join(self._store.display_item_name(i) for i in sig.signature_items[:5])
             sig_lbl = QLabel(f"海克斯招牌定位（低权重参考，以大数据为准）：【{sig.archetype}】{sig_names} — {sig.note}")
             sig_lbl.setWordWrap(True)
@@ -4695,7 +4853,7 @@ class LookupWindow(QWidget):
             )
             self.detail_lay.addWidget(sig_lbl)
         if builds:
-            b_hdr = QLabel("26.23 高胜率有序三件套")
+            b_hdr = QLabel("商店装备页预览" if self._cfg.shop_sets_enabled else "装备页预览 · 可在设置中开启写入商店")
             b_hdr.setFont(display_font(11, bold=True, letter_spacing=0.6))
             b_hdr.setStyleSheet("color: #CBD5E1; padding-top: 4px;")
             self.detail_lay.addWidget(b_hdr)
@@ -4705,6 +4863,11 @@ class LookupWindow(QWidget):
                 bl = QHBoxLayout(bc)
                 bl.setContentsMargins(12, 7, 12, 7)
                 bl.setSpacing(6)
+                label = QLabel(b.label.split("(")[0])
+                local_n = self._store.get_build_sample(hid, b.items, b.required_augment_id).total.games
+                label.setToolTip(b.label + (f"\n本机同套 {local_n:,} 场 · 按结算时持有的三件核心装统计" if local_n else ""))
+                label.setStyleSheet("border:none; color:#9CDDD9; font-size:11px; font-weight:bold;")
+                bl.addWidget(label)
                 for idx_i, iid in enumerate(b.items):
                     if idx_i > 0:
                         sep = QLabel("›")
@@ -4724,18 +4887,18 @@ class LookupWindow(QWidget):
                     ico.setToolTip(f"{it_disp} ({info.gold}G)" if it_disp == info.name else f"{it_disp}（国服：{info.name} · {info.gold}G）")
                     nm_lbl = QLabel(it_disp)
                     nm_lbl.setStyleSheet("border: none; background: transparent; color: #F0E6D2; font-weight: bold; font-size: 12px;")
-                    if it_disp != info.name:
-                        nm_lbl.setToolTip(f"{it_disp}（国服：{info.name}）")
                     bl.addWidget(ico)
+                    nm_lbl.setMinimumWidth(0)
+                    nm_lbl.setToolTip(f"{it_disp}（国服：{info.name}）" if it_disp != info.name else it_disp)
                     bl.addWidget(nm_lbl)
-                ml = QLabel(f"胜率 {b.win_rate * 100:.2f}%  ·  选用 {b.pick_rate * 100:.1f}%  ·  {b.games:,}场")
+                ml = QLabel(b.stats)
                 ml.setStyleSheet("border: none; background: transparent; color: #0AC8B9; font-size: 11px;")
                 bl.addStretch(1)
                 bl.addWidget(ml)
                 self.detail_lay.addWidget(bc)
 
         # 5. Bottom 4 Traps
-        if len(scored) >= 4:
+        if not profile and len(scored) >= 4:
             trap_names = "   |   ".join(
                 f"{self._store.display_augment_name(s.augment_id, s.name)} ({s.delta * 100:+.1f}%)"
                 for s in scored[-4:]
